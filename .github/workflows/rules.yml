@@ -1,0 +1,52 @@
+name: rules
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: install semgrep
+        run: pip install semgrep==1.160.0
+
+      - name: semgrep --validate
+        run: |
+          for dir in cve-*/; do
+            dir=${dir%/}
+            if semgrep --validate --config "$dir/$dir.yaml" --metrics=off >/dev/null 2>&1; then
+              echo "ok       $dir"
+            else
+              echo "невалиден $dir"
+              echo "::error file=$dir/$dir.yaml::конфиг невалиден"
+              semgrep --validate --config "$dir/$dir.yaml" --metrics=off 2>&1 | grep '\[ERROR\]' || true
+            fi
+          done
+
+      - name: semgrep --test
+        run: bash scripts/run-tests.sh | tee /tmp/tests.txt
+
+      - name: сводка
+        if: always()
+        run: |
+          {
+            echo '## Правила'
+            echo
+            python3 scripts/report.py --markdown
+            echo
+            echo '## semgrep --test'
+            echo
+            echo '```'
+            grep -E '^==|passed|did not pass|mismatch|не прошли' /tmp/tests.txt || true
+            echo '```'
+            echo
+            echo 'Разбор расхождений: docs/known-issues.md'
+          } >> "$GITHUB_STEP_SUMMARY"
