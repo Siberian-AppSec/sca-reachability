@@ -6,7 +6,7 @@ public final class Application {
 
     public static void main(String[] args) {
         System.out.println(STARTUP_MESSAGE);
-        System.out.println("Base structure is ready. CVE scenarios are not implemented yet.");
+        System.out.println("Base structure is ready. Functional modules are not implemented yet.");
     }
 
     private Application() {

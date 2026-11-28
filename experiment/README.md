@@ -42,10 +42,10 @@ src/
 ├── main/
 │   ├── java/org/cvepath/experiment/
 │   │   ├── Application.java
-│   │   └── scenarios/
+│   │   └── modules/
 │   └── resources/
 └── test/
     └── java/
 ```
 
-, где `scenarios/` — пакет для реализации отдельных функциональных сценариев.
+, где `modules/` — пакет функциональных модулей сервиса (`documents`, `search`, `templates`, `validation`, `integration` и другие).
