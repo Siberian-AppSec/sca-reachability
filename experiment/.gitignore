@@ -2,3 +2,4 @@
 build/
 !gradle/wrapper/gradle-wrapper.jar
 docs/
+data/
