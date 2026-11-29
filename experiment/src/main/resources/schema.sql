@@ -7,3 +7,12 @@ CREATE TABLE IF NOT EXISTS documents (
     uploaded_at       TIMESTAMP    NOT NULL,
     storage_path      VARCHAR(512) NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS document_templates (
+    id         VARCHAR(36)  PRIMARY KEY,
+    name       VARCHAR(255) NOT NULL,
+    type       VARCHAR(16)  NOT NULL,
+    content    CLOB         NOT NULL,
+    created_at TIMESTAMP    NOT NULL,
+    updated_at TIMESTAMP    NOT NULL
+);

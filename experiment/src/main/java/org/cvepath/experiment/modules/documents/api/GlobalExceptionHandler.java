@@ -3,13 +3,16 @@ package org.cvepath.experiment.modules.documents.api;
 import org.cvepath.experiment.modules.documents.api.dto.ErrorResponse;
 import org.cvepath.experiment.modules.documents.service.DocumentNotFoundException;
 import org.cvepath.experiment.modules.documents.service.DocumentStorageException;
+import org.cvepath.experiment.modules.templates.service.TemplateNotFoundException;
 import org.cvepath.experiment.modules.validation.InvalidDocumentMetadataException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.thymeleaf.exceptions.TemplateProcessingException;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler {
@@ -20,13 +23,27 @@ public class GlobalExceptionHandler {
                 .body(new ErrorResponse(HttpStatus.NOT_FOUND.value(), e.getMessage()));
     }
 
+    @ExceptionHandler(TemplateNotFoundException.class)
+    public ResponseEntity<ErrorResponse> handleTemplateNotFound(TemplateNotFoundException e) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(new ErrorResponse(HttpStatus.NOT_FOUND.value(), e.getMessage()));
+    }
+
     @ExceptionHandler(InvalidDocumentMetadataException.class)
     public ResponseEntity<ErrorResponse> handleInvalidMetadata(InvalidDocumentMetadataException e) {
         return ResponseEntity.badRequest()
                 .body(new ErrorResponse(HttpStatus.BAD_REQUEST.value(), e.getMessage()));
     }
 
+    @ExceptionHandler(TemplateProcessingException.class)
+    public ResponseEntity<ErrorResponse> handleTemplateProcessing(TemplateProcessingException e) {
+        return ResponseEntity.badRequest()
+                .body(new ErrorResponse(HttpStatus.BAD_REQUEST.value(),
+                        "Ошибка рендеринга шаблона: " + e.getMessage()));
+    }
+
     @ExceptionHandler({IllegalArgumentException.class,
+            HttpMessageNotReadableException.class,
             MissingServletRequestPartException.class,
             MaxUploadSizeExceededException.class})
     public ResponseEntity<ErrorResponse> handleBadRequest(Exception e) {
