@@ -11,6 +11,7 @@ import java.util.UUID;
 
 import org.cvepath.experiment.modules.documents.domain.Document;
 import org.cvepath.experiment.modules.documents.persistence.DocumentRepository;
+import org.cvepath.experiment.modules.validation.DocumentMetadataValidator;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -20,11 +21,14 @@ public class DocumentService {
     private static final int MAX_TEXT_FIELD_LENGTH = 255;
 
     private final DocumentRepository repository;
+    private final DocumentMetadataValidator metadataValidator;
     private final Path storageDirectory;
 
     public DocumentService(DocumentRepository repository,
+                           DocumentMetadataValidator metadataValidator,
                            @Value("${documents.storage.dir}") String storageDirectory) throws IOException {
         this.repository = repository;
+        this.metadataValidator = metadataValidator;
         this.storageDirectory = Path.of(storageDirectory);
         Files.createDirectories(this.storageDirectory);
     }
@@ -42,6 +46,7 @@ public class DocumentService {
             throw new IllegalArgumentException("Файл пуст");
         }
         String effectiveTitle = resolveTitle(title, fileName);
+        metadataValidator.validateTitle(effectiveTitle);
         String effectiveMimeType = mimeType == null || mimeType.isBlank()
                 ? "application/octet-stream"
                 : mimeType.strip();
@@ -84,14 +89,10 @@ public class DocumentService {
     }
 
     private String resolveTitle(String title, String fileName) {
-        if (title == null || title.isBlank()) {
+        if (title == null) {
             return fileName;
         }
-        String effective = title.strip();
-        if (effective.length() > MAX_TEXT_FIELD_LENGTH) {
-            throw new IllegalArgumentException("Название слишком длинное");
-        }
-        return effective;
+        return title.strip();
     }
 
     private void deleteQuietly(Path path) {

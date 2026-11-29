@@ -3,6 +3,7 @@ package org.cvepath.experiment.modules.documents.api;
 import org.cvepath.experiment.modules.documents.api.dto.ErrorResponse;
 import org.cvepath.experiment.modules.documents.service.DocumentNotFoundException;
 import org.cvepath.experiment.modules.documents.service.DocumentStorageException;
+import org.cvepath.experiment.modules.validation.InvalidDocumentMetadataException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -17,6 +18,12 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ErrorResponse> handleNotFound(DocumentNotFoundException e) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND)
                 .body(new ErrorResponse(HttpStatus.NOT_FOUND.value(), e.getMessage()));
+    }
+
+    @ExceptionHandler(InvalidDocumentMetadataException.class)
+    public ResponseEntity<ErrorResponse> handleInvalidMetadata(InvalidDocumentMetadataException e) {
+        return ResponseEntity.badRequest()
+                .body(new ErrorResponse(HttpStatus.BAD_REQUEST.value(), e.getMessage()));
     }
 
     @ExceptionHandler({IllegalArgumentException.class,

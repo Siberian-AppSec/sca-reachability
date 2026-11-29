@@ -20,6 +20,10 @@ dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-security'
     implementation 'org.springframework.boot:spring-boot-starter-jdbc'
 
+    implementation 'org.hibernate.validator:hibernate-validator:6.1.5.Final'
+    implementation 'jakarta.validation:jakarta.validation-api:2.0.2'
+    implementation 'org.glassfish:jakarta.el:3.0.3'
+
     runtimeOnly 'com.h2database:h2:2.0.204'
 
     testImplementation platform('org.junit:junit-bom:5.10.2')
