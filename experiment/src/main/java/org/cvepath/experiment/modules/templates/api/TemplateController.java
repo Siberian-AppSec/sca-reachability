@@ -7,11 +7,14 @@ import java.util.List;
 import org.cvepath.experiment.modules.templates.api.dto.RenderRequest;
 import org.cvepath.experiment.modules.templates.api.dto.TemplateRequest;
 import org.cvepath.experiment.modules.templates.api.dto.TemplateResponse;
+import org.cvepath.experiment.modules.templates.api.dto.TransformRequest;
 import org.cvepath.experiment.modules.templates.domain.DocumentTemplate;
 import org.cvepath.experiment.modules.templates.domain.RenderedDocument;
 import org.cvepath.experiment.modules.templates.domain.TemplateType;
 import org.cvepath.experiment.modules.templates.service.TemplateRenderService;
 import org.cvepath.experiment.modules.templates.service.TemplateService;
+import org.cvepath.experiment.modules.templates.service.TemplateSubstitutionService;
+import org.cvepath.experiment.modules.templates.service.XsltTransformService;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -29,10 +32,17 @@ public class TemplateController {
 
     private final TemplateService templateService;
     private final TemplateRenderService renderService;
+    private final XsltTransformService transformService;
+    private final TemplateSubstitutionService substitutionService;
 
-    public TemplateController(TemplateService templateService, TemplateRenderService renderService) {
+    public TemplateController(TemplateService templateService,
+                              TemplateRenderService renderService,
+                              XsltTransformService transformService,
+                              TemplateSubstitutionService substitutionService) {
         this.templateService = templateService;
         this.renderService = renderService;
+        this.transformService = transformService;
+        this.substitutionService = substitutionService;
     }
 
     @PostMapping
@@ -75,11 +85,28 @@ public class TemplateController {
                 .body(rendered.content());
     }
 
+    @PostMapping("/{id}/transform")
+    public ResponseEntity<String> transform(@PathVariable String id, @RequestBody TransformRequest request) {
+        String result = transformService.transform(id, request.xml());
+        return ResponseEntity.ok()
+                .contentType(new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8))
+                .body(result);
+    }
+
+    @PostMapping("/{id}/substitute")
+    public ResponseEntity<String> substitute(@PathVariable String id) {
+        String result = substitutionService.substitute(id);
+        return ResponseEntity.ok()
+                .contentType(new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8))
+                .body(result);
+    }
+
     private MediaType mediaType(TemplateType type) {
         return switch (type) {
             case TEXT -> new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8);
             case HTML -> new MediaType(MediaType.TEXT_HTML, StandardCharsets.UTF_8);
             case XML -> new MediaType(MediaType.APPLICATION_XML, StandardCharsets.UTF_8);
+            case XSLT -> throw new IllegalStateException("Тип XSLT не поддерживает рендеринг Thymeleaf");
         };
     }
 }

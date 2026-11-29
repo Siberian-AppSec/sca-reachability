@@ -2,6 +2,7 @@ package org.cvepath.experiment.modules.templates.service;
 
 import java.io.StringWriter;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.Map;
 
 import org.cvepath.experiment.modules.templates.domain.DocumentTemplate;
@@ -23,7 +24,7 @@ public class TemplateRenderService {
 
     public TemplateRenderService(TemplateRepository repository) {
         this.repository = repository;
-        for (TemplateType type : TemplateType.values()) {
+        for (TemplateType type : EnumSet.of(TemplateType.TEXT, TemplateType.HTML, TemplateType.XML)) {
             TemplateEngine engine = new TemplateEngine();
             StringTemplateResolver resolver = new StringTemplateResolver();
             resolver.setTemplateMode(TemplateMode.valueOf(type.name()));
@@ -35,6 +36,10 @@ public class TemplateRenderService {
     public RenderedDocument render(String id, Map<String, Object> variables) {
         DocumentTemplate template = repository.findById(id)
                 .orElseThrow(() -> new TemplateNotFoundException(id));
+        if (template.type() == TemplateType.XSLT) {
+            throw new IllegalArgumentException(
+                    "Шаблон типа XSLT не поддерживает рендеринг Thymeleaf; используйте POST /templates/{id}/transform");
+        }
 
         Context context = new Context();
         if (variables != null) {

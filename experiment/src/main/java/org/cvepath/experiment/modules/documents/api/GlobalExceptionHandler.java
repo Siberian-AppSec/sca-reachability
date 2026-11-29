@@ -4,6 +4,7 @@ import org.cvepath.experiment.modules.documents.api.dto.ErrorResponse;
 import org.cvepath.experiment.modules.documents.service.DocumentNotFoundException;
 import org.cvepath.experiment.modules.documents.service.DocumentStorageException;
 import org.cvepath.experiment.modules.templates.service.TemplateNotFoundException;
+import org.cvepath.experiment.modules.templates.service.XsltTransformationException;
 import org.cvepath.experiment.modules.validation.InvalidDocumentMetadataException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -40,6 +41,12 @@ public class GlobalExceptionHandler {
         return ResponseEntity.badRequest()
                 .body(new ErrorResponse(HttpStatus.BAD_REQUEST.value(),
                         "Ошибка рендеринга шаблона: " + e.getMessage()));
+    }
+
+    @ExceptionHandler(XsltTransformationException.class)
+    public ResponseEntity<ErrorResponse> handleXsltTransformation(XsltTransformationException e) {
+        return ResponseEntity.badRequest()
+                .body(new ErrorResponse(HttpStatus.BAD_REQUEST.value(), e.getMessage()));
     }
 
     @ExceptionHandler({IllegalArgumentException.class,

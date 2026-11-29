@@ -87,6 +87,6 @@ public class TemplateService {
             }
         }
         throw new IllegalArgumentException("Недопустимый тип шаблона: " + type.strip()
-                + " (допустимы TEXT, HTML, XML)");
+                + " (допустимы TEXT, HTML, XML, XSLT)");
     }
 }
