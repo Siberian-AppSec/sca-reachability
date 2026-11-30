@@ -11,6 +11,7 @@ import java.util.UUID;
 
 import org.cvepath.experiment.modules.audit.domain.AuditAction;
 import org.cvepath.experiment.modules.audit.domain.AuditResourceType;
+import org.cvepath.experiment.modules.audit.diagnostics.DiagnosticsJournal;
 import org.cvepath.experiment.modules.audit.journal.AuditJournal;
 import org.cvepath.experiment.modules.audit.service.AuditService;
 import org.cvepath.experiment.modules.documents.domain.Document;
@@ -29,17 +30,20 @@ public class DocumentService {
     private final DocumentMetadataValidator metadataValidator;
     private final AuditService auditService;
     private final AuditJournal auditJournal;
+    private final DiagnosticsJournal diagnosticsJournal;
     private final Path storageDirectory;
 
     public DocumentService(DocumentRepository repository,
                            DocumentMetadataValidator metadataValidator,
                            AuditService auditService,
                            AuditJournal auditJournal,
+                           DiagnosticsJournal diagnosticsJournal,
                            @Value("${documents.storage.dir}") String storageDirectory) throws IOException {
         this.repository = repository;
         this.metadataValidator = metadataValidator;
         this.auditService = auditService;
         this.auditJournal = auditJournal;
+        this.diagnosticsJournal = diagnosticsJournal;
         this.storageDirectory = Path.of(storageDirectory);
         Files.createDirectories(this.storageDirectory);
     }
@@ -83,6 +87,7 @@ public class DocumentService {
         auditService.record(AuditAction.DOCUMENT_UPLOADED, AuditResourceType.DOCUMENT,
                 document.id(), "Загружен документ");
         auditJournal.documentUploaded(effectiveTitle);
+        diagnosticsJournal.documentUploaded(document.id());
         return document;
     }
 

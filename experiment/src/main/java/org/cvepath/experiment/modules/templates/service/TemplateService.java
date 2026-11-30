@@ -6,6 +6,7 @@ import java.util.UUID;
 
 import org.cvepath.experiment.modules.audit.domain.AuditAction;
 import org.cvepath.experiment.modules.audit.domain.AuditResourceType;
+import org.cvepath.experiment.modules.audit.diagnostics.DiagnosticsJournal;
 import org.cvepath.experiment.modules.audit.service.AuditService;
 import org.cvepath.experiment.modules.templates.domain.DocumentTemplate;
 import org.cvepath.experiment.modules.templates.domain.TemplateType;
@@ -20,10 +21,13 @@ public class TemplateService {
 
     private final TemplateRepository repository;
     private final AuditService auditService;
+    private final DiagnosticsJournal diagnosticsJournal;
 
-    public TemplateService(TemplateRepository repository, AuditService auditService) {
+    public TemplateService(TemplateRepository repository, AuditService auditService,
+                           DiagnosticsJournal diagnosticsJournal) {
         this.repository = repository;
         this.auditService = auditService;
+        this.diagnosticsJournal = diagnosticsJournal;
     }
 
     @Transactional
@@ -38,6 +42,7 @@ public class TemplateService {
         repository.insert(template);
         auditService.record(AuditAction.TEMPLATE_CREATED, AuditResourceType.TEMPLATE,
                 template.id(), "Создан шаблон документа");
+        diagnosticsJournal.templateCreated(template.id());
         return template;
     }
 
@@ -63,6 +68,7 @@ public class TemplateService {
         repository.update(updated);
         auditService.record(AuditAction.TEMPLATE_UPDATED, AuditResourceType.TEMPLATE,
                 updated.id(), "Обновлён шаблон документа");
+        diagnosticsJournal.templateUpdated(updated.id());
         return updated;
     }
 
@@ -73,6 +79,7 @@ public class TemplateService {
         repository.deleteById(existing.id());
         auditService.record(AuditAction.TEMPLATE_DELETED, AuditResourceType.TEMPLATE,
                 existing.id(), "Удалён шаблон документа");
+        diagnosticsJournal.templateDeleted(existing.id());
     }
 
     private String requiredName(String name) {
