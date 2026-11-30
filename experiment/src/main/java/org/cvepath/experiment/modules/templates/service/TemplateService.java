@@ -4,10 +4,14 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
+import org.cvepath.experiment.modules.audit.domain.AuditAction;
+import org.cvepath.experiment.modules.audit.domain.AuditResourceType;
+import org.cvepath.experiment.modules.audit.service.AuditService;
 import org.cvepath.experiment.modules.templates.domain.DocumentTemplate;
 import org.cvepath.experiment.modules.templates.domain.TemplateType;
 import org.cvepath.experiment.modules.templates.persistence.TemplateRepository;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class TemplateService {
@@ -15,11 +19,14 @@ public class TemplateService {
     private static final int MAX_NAME_LENGTH = 255;
 
     private final TemplateRepository repository;
+    private final AuditService auditService;
 
-    public TemplateService(TemplateRepository repository) {
+    public TemplateService(TemplateRepository repository, AuditService auditService) {
         this.repository = repository;
+        this.auditService = auditService;
     }
 
+    @Transactional
     public DocumentTemplate create(String name, String type, String content) {
         String effectiveName = requiredName(name);
         TemplateType effectiveType = parseType(type);
@@ -29,6 +36,8 @@ public class TemplateService {
         DocumentTemplate template = new DocumentTemplate(UUID.randomUUID().toString(),
                 effectiveName, effectiveType, content, now, now);
         repository.insert(template);
+        auditService.record(AuditAction.TEMPLATE_CREATED, AuditResourceType.TEMPLATE,
+                template.id(), "Создан шаблон документа");
         return template;
     }
 
@@ -40,6 +49,7 @@ public class TemplateService {
         return repository.findById(id).orElseThrow(() -> new TemplateNotFoundException(id));
     }
 
+    @Transactional
     public DocumentTemplate update(String id, String name, String type, String content) {
         String effectiveName = requiredName(name);
         TemplateType effectiveType = parseType(type);
@@ -51,13 +61,18 @@ public class TemplateService {
         DocumentTemplate updated = new DocumentTemplate(existing.id(), effectiveName, effectiveType,
                 content, existing.createdAt(), LocalDateTime.now());
         repository.update(updated);
+        auditService.record(AuditAction.TEMPLATE_UPDATED, AuditResourceType.TEMPLATE,
+                updated.id(), "Обновлён шаблон документа");
         return updated;
     }
 
+    @Transactional
     public void delete(String id) {
         DocumentTemplate existing = repository.findById(id)
                 .orElseThrow(() -> new TemplateNotFoundException(id));
         repository.deleteById(existing.id());
+        auditService.record(AuditAction.TEMPLATE_DELETED, AuditResourceType.TEMPLATE,
+                existing.id(), "Удалён шаблон документа");
     }
 
     private String requiredName(String name) {

@@ -9,11 +9,16 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
+import org.cvepath.experiment.modules.audit.domain.AuditAction;
+import org.cvepath.experiment.modules.audit.domain.AuditResourceType;
+import org.cvepath.experiment.modules.audit.journal.AuditJournal;
+import org.cvepath.experiment.modules.audit.service.AuditService;
 import org.cvepath.experiment.modules.documents.domain.Document;
 import org.cvepath.experiment.modules.documents.persistence.DocumentRepository;
 import org.cvepath.experiment.modules.validation.DocumentMetadataValidator;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class DocumentService {
@@ -22,17 +27,24 @@ public class DocumentService {
 
     private final DocumentRepository repository;
     private final DocumentMetadataValidator metadataValidator;
+    private final AuditService auditService;
+    private final AuditJournal auditJournal;
     private final Path storageDirectory;
 
     public DocumentService(DocumentRepository repository,
                            DocumentMetadataValidator metadataValidator,
+                           AuditService auditService,
+                           AuditJournal auditJournal,
                            @Value("${documents.storage.dir}") String storageDirectory) throws IOException {
         this.repository = repository;
         this.metadataValidator = metadataValidator;
+        this.auditService = auditService;
+        this.auditJournal = auditJournal;
         this.storageDirectory = Path.of(storageDirectory);
         Files.createDirectories(this.storageDirectory);
     }
 
+    @Transactional
     public Document upload(InputStream content, long declaredSize, String originalFilename,
                            String mimeType, String title) {
         if (originalFilename == null || originalFilename.isBlank()) {
@@ -68,6 +80,9 @@ public class DocumentService {
         Document document = new Document(id, effectiveTitle, fileName, effectiveMimeType,
                 storedSize, LocalDateTime.now(), target.toString());
         repository.insert(document);
+        auditService.record(AuditAction.DOCUMENT_UPLOADED, AuditResourceType.DOCUMENT,
+                document.id(), "Загружен документ");
+        auditJournal.documentUploaded(effectiveTitle);
         return document;
     }
 

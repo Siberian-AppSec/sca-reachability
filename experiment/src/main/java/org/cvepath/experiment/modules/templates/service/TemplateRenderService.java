@@ -5,6 +5,9 @@ import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.Map;
 
+import org.cvepath.experiment.modules.audit.domain.AuditAction;
+import org.cvepath.experiment.modules.audit.domain.AuditResourceType;
+import org.cvepath.experiment.modules.audit.service.AuditService;
 import org.cvepath.experiment.modules.templates.domain.DocumentTemplate;
 import org.cvepath.experiment.modules.templates.domain.RenderedDocument;
 import org.cvepath.experiment.modules.templates.domain.TemplateType;
@@ -20,10 +23,12 @@ import org.thymeleaf.templateresolver.StringTemplateResolver;
 public class TemplateRenderService {
 
     private final TemplateRepository repository;
+    private final AuditService auditService;
     private final Map<TemplateType, TemplateEngine> engines = new EnumMap<>(TemplateType.class);
 
-    public TemplateRenderService(TemplateRepository repository) {
+    public TemplateRenderService(TemplateRepository repository, AuditService auditService) {
         this.repository = repository;
+        this.auditService = auditService;
         for (TemplateType type : EnumSet.of(TemplateType.TEXT, TemplateType.HTML, TemplateType.XML)) {
             TemplateEngine engine = new TemplateEngine();
             StringTemplateResolver resolver = new StringTemplateResolver();
@@ -49,6 +54,9 @@ public class TemplateRenderService {
         ITemplateEngine engine = engines.get(template.type());
         StringWriter writer = new StringWriter();
         engine.process(template.content(), context, writer);
-        return new RenderedDocument(writer.toString(), template.type());
+        RenderedDocument rendered = new RenderedDocument(writer.toString(), template.type());
+        auditService.record(AuditAction.TEMPLATE_RENDERED, AuditResourceType.TEMPLATE,
+                template.id(), "Выполнен рендеринг шаблона Thymeleaf");
+        return rendered;
     }
 }
