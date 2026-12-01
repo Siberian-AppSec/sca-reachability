@@ -3,6 +3,7 @@ package org.cvepath.experiment.modules.documents.api;
 import org.cvepath.experiment.modules.documents.api.dto.ErrorResponse;
 import org.cvepath.experiment.modules.documents.service.DocumentNotFoundException;
 import org.cvepath.experiment.modules.documents.service.DocumentStorageException;
+import org.cvepath.experiment.modules.integration.domain.DatabaseConnectionCheckException;
 import org.cvepath.experiment.modules.templates.service.TemplateNotFoundException;
 import org.cvepath.experiment.modules.templates.service.XsltTransformationException;
 import org.cvepath.experiment.modules.validation.InvalidDocumentMetadataException;
@@ -62,5 +63,11 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ErrorResponse> handleStorage(DocumentStorageException e) {
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(new ErrorResponse(HttpStatus.INTERNAL_SERVER_ERROR.value(), e.getMessage()));
+    }
+
+    @ExceptionHandler(DatabaseConnectionCheckException.class)
+    public ResponseEntity<ErrorResponse> handleDatabaseConnectionCheck(DatabaseConnectionCheckException e) {
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                .body(new ErrorResponse(HttpStatus.BAD_GATEWAY.value(), e.getMessage()));
     }
 }

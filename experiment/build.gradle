@@ -34,7 +34,7 @@ dependencies {
 
     implementation 'org.codehaus.janino:janino:3.1.12'
 
-    runtimeOnly 'com.h2database:h2:2.0.204'
+    implementation 'com.h2database:h2:2.0.204'
 
     testImplementation platform('org.junit:junit-bom:5.10.2')
     testImplementation 'org.junit.jupiter:junit-jupiter'
