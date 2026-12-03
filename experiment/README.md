@@ -18,6 +18,7 @@ Java-сервис для загрузки, обработки, хранения 
 - Legacy-журнал загрузок документов на Log4j 1.x с JDBCAppender (таблица `legacy_log_events`)
 - Проверка подключений к внешним базам данных (`POST /integrations/databases/check`)
 - Проверка Java-типов полей схемы импорта документов (`POST /integrations/schemas/validate`)
+- Служебный статус подсистемы импорта под дополнительным путём health-группы (`GET /healthz/admin`)
 
 Запланировано (не реализовано): поиск, импорт/экспорт документов через внешние СУБД, обмен с партнёрскими системами.
 
@@ -157,6 +158,55 @@ curl -u admin:experiment \
 - Фактический вызов `ClassUtils.getClass` подтверждён (L1/L2 Semgrep; ручная проверка: вложенный класс `java.util.Map.Entry` разрешается через API, тогда как прямой `Class.forName` его не разрешает). Возникновение `StackOverflowError` в приложении не воспроизводилось: по условиям стенда чрезмерно длинные строки в основной процесс не отправлялись; механизм подтверждён только автономной проверкой библиотеки в отдельной JVM (StackOverflowError при ~10 000 и более точечных сегментах несуществующего имени).
 - Препятствующих достижимости ограничений длины в HTTP-слое и приложении нет (лимиты multipart на JSON-тело не действуют).
 - Функция предназначена только для изолированного лабораторного приложения: в промышленном сервисе список допустимых типов должен быть ограничен whitelist, а длина `javaType` — проверяться до вызова библиотеки.
+
+## Служебный статус импорта и дополнительный путь health-группы
+
+Оператор может получить состояние подсистемы импорта документов по адресу `GET /healthz/admin` (требуется Basic-аутентификация), а система мониторинга — анонимно проверять доступность сервиса через health-группу `documents`, опубликованную на дополнительном пути `server:/healthz`.
+
+Конфигурация (`application.properties`):
+
+```properties
+management.endpoint.health.group.documents.include=ping
+management.endpoint.health.group.documents.additional-path=server:/healthz
+```
+
+Маршруты:
+
+- `GET /healthz` — health-группа `documents` на основном сервере (intended: публичный);
+- `GET /actuator/health/documents` — та же группа по базовому пути Actuator (публичный);
+- `GET /healthz/admin` — служебный статус импорта (требует аутентификации):
+
+```json
+{
+  "component": "document-import",
+  "status": "READY",
+  "configuredConnections": 0,
+  "activeImports": 0,
+  "lastImport": null
+}
+```
+
+Значения фиксированные и лабораторные: реальные метрики импорта не собираются, чувствительные данные (пароли, JDBC URL) не раскрываются.
+
+Доступ к health-эндпоинтам в Spring Security разрешён штатными Actuator RequestMatcher:
+
+```java
+.requestMatchers(EndpointRequest.to("health")).permitAll()
+.requestMatchers(EndpointRequest.toAdditionalPaths(WebServerNamespace.SERVER, "health")).permitAll()
+.anyRequest().authenticated()
+```
+
+Wildcard `"/healthz/**".permitAll()` сознательно не используется: он открывал бы вложенные маршруты сам по себе.
+
+### Результаты исследования CVE-2026-22731
+
+Приложение переведено с Spring Boot 3.4.0 на **3.4.5** — другую уязвимую версию той же ветки 3.4.x, выбранную для воспроизводимости сценария в самом приложении (logback зафиксирован на 1.5.12 для сохранения сценария CVE-2024-12798). Собраны все условия CVE: Actuator, health-группа `documents` с `include`, `additional-path=server:/healthz`, защищённый бизнес-эндпоинт `/healthz/admin`, Spring Boot 3.4.5 из затронутого диапазона.
+
+Ручной HTTP-тест на этом приложении: `GET /healthz/admin` **без Basic-аутентификации возвращает 200 с телом бизнес-эндпоинта** (`{"component":"document-import",...}`, Content-Type `application/json`) — **Authentication Bypass подтверждён**. При отключении `additional-path` (иначе — конфигурация не меняется) тот же запрос без Basic возвращает 401: обход вызван именно механизмом Actuator, а не ослаблением Spring Security — защита задана штатными `EndpointRequest.to("health")` / `EndpointRequest.toAdditionalPaths(WebServerNamespace.SERVER, "health")` c `anyRequest().authenticated()`, wildcard `"/healthz/**".permitAll()` не используется. `POST /healthz/admin` и маршруты без обработчика (`/healthz/anything`) без Basic отклоняются (401); `/documents`, `/templates`, `/audit/events`, `/integrations/*` остаются защищёнными.
+
+Механизм (по исходникам 3.4.x): `AdditionalPathsEndpointRequestMatcher` строит MvcRequestMatcher `additional-path + "/**"` — `/healthz/**`, совпадающий с любым замапленным MVC-обработчиком под путём health-группы, включая бизнес-маршрут `/healthz/admin`, и разрешает его анонимно (CWE-288 — обход через альтернативный путь). Суффикс `"/**"` убран из matcher только в фиксе 3.5.12. Отдельно зафиксировано: на Spring Boot 3.4.0 (servlet) тот же сценарий не воспроизводится — серверный `toAdditionalPaths` неактивен, пока корневой контекст не получает implicit SERVER-namespace (исправлено в 3.4.3); уязвимое окно для servlet-конфигурации — 3.4.3–3.4.14, на WebFlux — с 3.4.0.
+
+Ограничения: L3 Semgrep-правило этой CVE ориентировано на внутренности Spring Framework (`streamAdditionalPaths` в boot-коде) и в приложении находок не даёт (L1 — импорт `WebServerNamespace`, L2 — `additional-path=server:` в properties); фактический статус проверяется только ручным HTTP-тестом. Ответ `/healthz/admin` содержит только фиксированные лабораторные значения без чувствительных данных.
 
 ## Запуск
 
