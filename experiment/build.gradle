@@ -34,6 +34,8 @@ dependencies {
 
     implementation 'org.codehaus.janino:janino:3.1.12'
 
+    implementation 'org.hibernate:hibernate-core-jakarta:5.6.15.Final'
+
     implementation 'ch.qos.logback:logback-classic:1.5.12'
     implementation 'ch.qos.logback:logback-core:1.5.12'
 

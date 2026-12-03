@@ -19,6 +19,7 @@ Java-сервис для загрузки, обработки, хранения 
 - Проверка подключений к внешним базам данных (`POST /integrations/databases/check`)
 - Проверка Java-типов полей схемы импорта документов (`POST /integrations/schemas/validate`)
 - Служебный статус подсистемы импорта под дополнительным путём health-группы (`GET /healthz/admin`)
+- Реестр импортированных legacy-записей на Hibernate ORM 5.6 (`/integrations/legacy-records`)
 
 Запланировано (не реализовано): поиск, импорт/экспорт документов через внешние СУБД, обмен с партнёрскими системами.
 
@@ -207,6 +208,52 @@ Wildcard `"/healthz/**".permitAll()` сознательно не использ�
 Механизм (по исходникам 3.4.x): `AdditionalPathsEndpointRequestMatcher` строит MvcRequestMatcher `additional-path + "/**"` — `/healthz/**`, совпадающий с любым замапленным MVC-обработчиком под путём health-группы, включая бизнес-маршрут `/healthz/admin`, и разрешает его анонимно (CWE-288 — обход через альтернативный путь). Суффикс `"/**"` убран из matcher только в фиксе 3.5.12. Отдельно зафиксировано: на Spring Boot 3.4.0 (servlet) тот же сценарий не воспроизводится — серверный `toAdditionalPaths` неактивен, пока корневой контекст не получает implicit SERVER-namespace (исправлено в 3.4.3); уязвимое окно для servlet-конфигурации — 3.4.3–3.4.14, на WebFlux — с 3.4.0.
 
 Ограничения: L3 Semgrep-правило этой CVE ориентировано на внутренности Spring Framework (`streamAdditionalPaths` в boot-коде) и в приложении находок не даёт (L1 — импорт `WebServerNamespace`, L2 — `additional-path=server:` в properties); фактический статус проверяется только ручным HTTP-тестом. Ответ `/healthz/admin` содержит только фиксированные лабораторные значения без чувствительных данных.
+
+## Реестр импортированных legacy-записей (Hibernate ORM)
+
+Document Service хранит записи из legacy-реестра документов: внешняя система назначает собственные строковые идентификаторы, которые сохраняются без переименования для последующей синхронизации. Оператор может зарегистрировать запись, просмотреть импортированные записи (с фильтром по источнику) и массово удалить записи одного источника.
+
+Персистентность модуля — `org.cvepath.experiment.modules.integration.legacy` — построена на **Hibernate ORM `org.hibernate:hibernate-core-jakarta:5.6.15.Final`** (уязвимая версия CVE-2026-0603, jakarta-вариант для совместимости с Boot 3.4.5). SessionFactory инициализируется вручную, без Spring Data JPA и JPA-автоконфигурации; используется отдельная H2-база `data/legacy-hibernate` (основная `data/documentdb` не затрагивается). Конфигурация:
+
+- `hibernate.hql.bulk_id_strategy = org.hibernate.hql.spi.id.inline.InlineIdsOrClauseBulkIdStrategy` — уязвимая стратегия (активна в созданной SessionFactory, подтверждается логом и формой генерируемого SQL);
+- `hbm2ddl.auto=update`, `show_sql=true` — SQL виден в логе приложения.
+
+Сущности: `LegacyDocumentRecord` (строковый `@Id`, `sourceSystem`, `title`, `importedAt`) с `@Inheritance(JOINED)` и подкласс `LegacyDocumentAttachment` (`fileName`, `sizeBytes`). JOINED-иерархия функционально необходима: bulk-операции по сущности, размазанной на несколько таблиц, выполняются через `MultiTableBulkIdStrategy` — именно она порождает SQL уязвимой стратегии.
+
+API (требуется Basic-аутентификация):
+
+```bash
+# регистрация записи внешнего реестра (kind: DOCUMENT — по умолчанию, или ATTACHMENT)
+curl -u admin:experiment -H "Content-Type: application/json" \
+  -d '{"id":"ARCHIVE-2026-001","sourceSystem":"legacy-archive","title":"Договор поставки"}' \
+  http://127.0.0.1:8080/integrations/legacy-records
+
+# список записей (опционально ?sourceSystem=...)
+curl -u admin:experiment http://127.0.0.1:8080/integrations/legacy-records
+
+# массовое удаление записей источника (HQL bulk delete, параметризованный)
+curl -u admin:experiment -X DELETE \
+  "http://127.0.0.1:8080/integrations/legacy-records/by-source?sourceSystem=legacy-archive"
+```
+
+Массовое удаление выполняется HQL-операцией `delete from LegacyDocumentRecord r where r.sourceSystem = :source` (параметр связан через `setParameter`; ручной SQL-конкатенации нет).
+
+### Результаты исследования CVE-2026-0603
+
+Разграничение уровней доказанности:
+
+1. **Уязвимая версия присутствует**: `hibernate-core-jakarta:5.6.15.Final` (Hibernate 5.6.15.Final в runtimeClasspath, подтверждено dependencyInsight и логом `HHH000412`). Примечание: advisory GHSA-2p5w-cvg5-gc5c и CSAF Red Hat связывают CVE с артефактом `org.hibernate:hibernate-core` (>= 5.2.8), jakarta-вариант в SCA-базах не перечислен — SCA-сопоставление по GAV может пропустить находку, хотя уязвимая реализация (`InlineIdsOrClauseBuilder` с неэкранирующим `quoteIdentifier`) в jakarta-JAR подтверждена по исходникам.
+2. **Опасная стратегия активна**: в созданной SessionFactory (лог «активная стратегия bulk_id: …InlineIdsOrClauseBulkIdStrategy»).
+3. **Bulk-операция реально достигает механизма Hibernate**: стек вызова ошибки проходит `MultiTableDeleteExecutor → AbstractInlineIdsDeleteHandlerImpl`; сгенерированный SQL имеет OR-clause форму стратегии: `delete from legacy_document_records where (id = 'ARCHIVE-2026-001') or (id = 'ARCHIVE-2026-002')` (SQL построен самой ORM).
+4. **Пользовательский ID попадает в хранилище**: INSERT параметризован (`insert … values (?, ?, ?, ?)`), ID с кавычкой сохраняется и читается из БД без изменений (проверено через API).
+5. **Сохранённый ID участвует в генерации SQL**: перед bulk-операцией Hibernate выполняет `select id from legacy_document_records where source_system=?` и инлайнит сохранённые значения в DELETE.
+6. **SQL-инъекция подтверждена экспериментально (second-order)**:
+   - дефект экранирования: ID `LAB-QUOTE-'-MARK` порождает `… where (id = 'LAB-QUOTE-'-MARK')` — кавычка не экранирована, H2 отвергает запрос (SQLGrammarException, 500);
+   - воздействие (bounded, изолированная БД, состояние сохранено): ID `LAB') or ('a'='a` порождает `… where (id = 'LAB') or ('a'='a')` — всегда-истинный предикат; удаление источника из одной записи ответило `deleted:1`, но уничтожило **все** записи обеих таблиц, включая контрольные из других источников. Демонстрация выполнена на безвредных контрольных записях в изолированной legacy-БД, исходное состояние восстановлено.
+
+Semgrep (правила не изменялись): L2 — 2 находки (`l2-builder-usage`: строковый литерал стратегии в `LegacyHibernateBootstrap`; `l2-jpa-string-id-with-joined-inheritance`: строковый `@Id` + JOINED); L1 — 0 (импортов InlineIds* в приложении нет, конфигурация программная — не в properties/xml); L3 — 0: sink (`new InlineIdsOrClauseBuilder`) находится внутри зависимости, поток проходит через БД, HTTP-источник и sink не встречаются ни в одном методе — классы причин зафиксированы; `l2-jpa-bulk-modifying-query` пропускает параметризованный вызов: обязательный `setParameter` разрывает цепочку `createQuery($Q).executeUpdate()` (подтверждено пробником: без параметра — срабатывает).
+
+Ограничения: jakarta.persistence-api 3.1.0 и byte-buddy 1.15.11 подняты BOM Boot поверх 3.0.0/1.12.18 из POM Hibernate — совместимость подтверждена рантаймом; уязвимость демонстрировалась только в изолированной lab-БД; SCA-разрыв для jakarta-артефакта зафиксирован выше.
 
 ## Запуск
 
