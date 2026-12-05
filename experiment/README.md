@@ -20,8 +20,9 @@ Java-сервис для загрузки, обработки, хранения 
 - Проверка Java-типов полей схемы импорта документов (`POST /integrations/schemas/validate`)
 - Служебный статус подсистемы импорта под дополнительным путём health-группы (`GET /healthz/admin`)
 - Реестр импортированных legacy-записей на Hibernate ORM 5.6 (`/integrations/legacy-records`)
+- Семантический поиск по каталогу документов с фильтрацией по метаданным (Spring AI `SimpleVectorStore`, `GET /integrations/semantic-search`)
 
-Запланировано (не реализовано): поиск, импорт/экспорт документов через внешние СУБД, обмен с партнёрскими системами.
+Запланировано (не реализовано): импорт/экспорт документов через внешние СУБД, обмен с партнёрскими системами.
 
 ## Аудит операций
 
@@ -255,6 +256,129 @@ Semgrep (правила не изменялись): L2 — 2 находки (`l2
 
 Ограничения: jakarta.persistence-api 3.1.0 и byte-buddy 1.15.11 подняты BOM Boot поверх 3.0.0/1.12.18 из POM Hibernate — совместимость подтверждена рантаймом; уязвимость демонстрировалась только в изолированной lab-БД; SCA-разрыв для jakarta-артефакта зафиксирован выше.
 
+## Семантический поиск по каталогу документов (Spring AI SimpleVectorStore)
+
+Document Service предоставляет сотрудникам поиск по проиндексированным описаниям документов: указывается поисковый запрос и поле метаданных (например, `category`, `department`, `language`, `sourceSystem`), по которому необходимо отфильтровать результаты. Поиск выполняется по смысловой близости текста запроса и описаний документов, фильтрация — по точному совпадению значения выбранного поля метаданных.
+
+### Архитектура
+
+Модуль `org.cvepath.experiment.modules.integration.search` разделён на HTTP-слой, бизнес-логику и интеграцию со Spring AI:
+
+```text
+SemanticSearchController (HTTP, валидация параметров)
+    → DocumentSemanticSearchService (бизнес-логика, сборка фильтра)
+        → SimpleVectorStore (Spring AI, similaritySearch + вычисление фильтра)
+```
+
+- `SemanticSearchConfig` — создаёт `DeterministicHashEmbeddingModel` и `SimpleVectorStore` через штатный builder выбранной версии: `SimpleVectorStore.builder(embeddingModel).build()`.
+- `DocumentCatalogIndex` — наполняет хранилище демонстрационными документами через реальный API `SimpleVectorStore.add(...)`.
+- `DocumentSemanticSearchService` — строит фильтр средствами библиотеки (`FilterExpressionBuilder.eq(filterKey, filterValue).build()` → `Filter.Expression`) и выполняет `SimpleVectorStore.similaritySearch(SearchRequest.builder()...filterExpression(filter).build())`.
+
+### Зависимость
+
+Подключён единственный артефакт Spring AI (не starter, без LLM SDK):
+
+```groovy
+implementation 'org.springframework.ai:spring-ai-vector-store:1.0.4'
+```
+
+Разрешение (Gradle, BOM Spring Boot 3.4.5 не менялся):
+
+- `org.springframework.ai:spring-ai-vector-store:1.0.4` → `spring-ai-model:1.0.4` → `spring-ai-commons:1.0.4`, `spring-ai-template-st:1.0.4`;
+- транзитивные версии приводятся BOM Boot к уже используемым в проекте: micrometer-observation 1.15.9 → 1.14.6, reactor-core 3.7.16 → 3.7.5, spring-messaging 6.2.16 → 6.2.6, jackson-databind → 2.18.3, spring-expression 6.2.6 — конфликтов на рантайме не выявлено;
+- зафиксированные версии не изменены: Logback 1.5.12, Hibernate ORM jakarta 5.6.15.Final, H2 2.0.204, commons-lang3 3.17.0.
+
+### Локальная детерминированная модель эмбеддингов
+
+`SimpleVectorStore` требует `EmbeddingModel`. Для лабораторного стенда реализован `DeterministicHashEmbeddingModel` — детерминированная хэш-модель без внешних вызовов (не языковая модель):
+
+- контракт Spring AI 1.0.4: реализованы абстрактные `call(EmbeddingRequest)` и `embed(Document)`, переопределён `dimensions()`; default-методы `embed(String)`/`embed(List<String>)` библиотеки цепочкой приводят к `call`;
+- вектор фиксированной размерности 128: меш токенов (веса 1.0) и символьных триграмм (0.5), индекс buckets — FNV-1a 64 по нормализованному тексту, итог L2-нормализован;
+- нет сетевых запросов, API-ключей, загрузки моделей и GPU; эмбеддинги стабильны между запусками (проверено повторным стартом: идентичные similarity score), одинаковы по размерности, ненулевые по норме.
+
+Модель предназначена для лабораторного поиска; качество семантической близости не является предметом эксперимента.
+
+### Исходные данные индекса
+
+Демонстрационный индекс в памяти (6 документов, `org.springframework.ai.document.Document` с фиксированными ID, добавлены через `vectorStore.add(...)` при старте; в логе видны строки `Calling EmbeddingModel for document id = ...` самой библиотеки):
+
+| ID | Документ | category | department | language | sourceSystem |
+|---|---|---|---|---|---|
+| doc-contract-001 | Договор поставки промышленного оборудования | contract | legal | ru | archive |
+| doc-contract-002 | Договор поставки канцелярских товаров | contract | procurement | ru | crm |
+| doc-act-001 | Акт выполненных работ | act | operations | ru | archive |
+| doc-invoice-001 | Счёт на оплату услуг связи | invoice | finance | ru | erp |
+| doc-regulation-001 | Внутренний регламент документооборота | regulation | legal | ru | archive |
+| doc-manual-001 | Техническая инструкция по эксплуатации сервера | manual | it | en | confluence |
+
+Отдельная БД не используется; существующая H2 не затрагивается.
+
+### API
+
+`GET /integrations/semantic-search` — параметры `query` (текст запроса), `filterKey` (поле метаданных), `filterValue` (ожидаемое значение). Все параметры обязательны; пустые — HTTP 400. Эндпоинт защищён HTTP Basic, как и остальные `/integrations/*`.
+
+```bash
+curl -u admin:experiment -G \
+  'http://127.0.0.1:8080/integrations/semantic-search' \
+  --data-urlencode 'query=договор поставки' \
+  --data-urlencode 'filterKey=category' \
+  --data-urlencode 'filterValue=contract'
+```
+
+Ответ — список документов с ID, текстом, метаданными и similarity score (поле `distance` в метаданных добавляет сам SimpleVectorStore):
+
+```json
+[
+  {
+    "documentId": "doc-contract-001",
+    "text": "Договор поставки промышленного оборудования...",
+    "metadata": {"category": "contract", "department": "legal", "language": "ru", "sourceSystem": "archive", "distance": 0.55},
+    "score": 0.45
+  }
+]
+```
+
+Ограничения лабораторной функции: `filterKey` передаётся из HTTP-запроса в фильтр векторного хранилища без белого списка полей и валидации символов. Это осознанное решение для экспериментального стенда (исследуемый сценарий CVE-2026-22738); в промышленном сервисе поле метаданных должно ограничиваться whitelist и экранироваться до передачи в хранилище, либо использоваться исправленная версия Spring AI (1.0.5+).
+
+### Результаты исследования CVE-2026-22738
+
+CVE-2026-22738 (CVSS 9.8, Critical, опубликована 26–27 марта 2026): SpEL Injection через неэкранированный ключ фильтра в `SimpleVectorStore`. Затронуты Spring AI 1.0.0–1.0.4 и 1.1.0–1.1.3; исправления — 1.0.5 и 1.1.4.
+
+Механизм (проверен по исходникам и байткоду артефакта 1.0.4 из Maven Central): `SimpleVectorStore.doFilterPredicate()` создаёт `StandardEvaluationContext`, кладёт туда `#metadata` и вычисляет `expressionParser.parseExpression(filterExpressionConverter.convertExpression(filter)).getValue(context, Boolean.class)`. В `SimpleVectorStoreFilterExpressionConverter.doKey()` идентификатор ключа вставляется в SpEL-строку без экранирования:
+
+```java
+context.append("#metadata['").append(identifier).append("']");
+```
+
+Значения фильтра в 1.0.4 экранируются (`emitSpelString`), ключ — нет: инъекция выполняется именно через `filterKey`, а не через `filterValue`.
+
+Разграничение уровней доказанности:
+
+1. **Уязвимая зависимость присутствует**: `org.springframework.ai:spring-ai-vector-store:1.0.4` (resolved, dependencyInsight; версия в затронутом диапазоне 1.0.0–1.0.4).
+2. **Используется SimpleVectorStore**: хранилище создано через builder, наполнено 6 документами (лог `Calling EmbeddingModel for document id = ...`), поиск и фильтрация реально выполняются.
+3. **Пользователь контролирует filterKey**: HTTP-параметр `filterKey` из `GET /integrations/semantic-search` без валидации передаётся в `FilterExpressionBuilder.eq(filterKey, filterValue)` и далее в `SearchRequest.filterExpression(...)`.
+4. **Фильтр действительно преобразуется в SpEL**: подтверждено stack trace при синтаксически неверном ключе `category'] == 'x' and ((` — `SpelParseException` с телом сконвертированного выражения `#metadata['category'] == 'x' and (('] == 'contract'`, трасса проходит `DocumentSemanticSearchService.search → AbstractObservationVectorStore.similaritySearch → SimpleVectorStore.doSimilaritySearch:139 → lambda$doFilterPredicate$2:147 → SpelExpressionParser.doParseExpression` (Spring Expression 6.2.6). Значит, `SimpleVectorStoreFilterExpressionConverter` и `SpelExpressionParser` реально достигаются внутри библиотеки; при корректных выражениях вычисление идёт через `StandardEvaluationContext` (`getValue(context, Boolean.class)`).
+5. **Изменение логики выражения подтверждено** (безвредные тесты, только localhost, без команд/файлов/сети):
+   - контроль `filterKey=category&filterValue=nonexistent` → 0 документов (`#metadata['category'] == 'nonexistent'`);
+   - инъекция `filterKey=category'] == 'nonexistent' or 'a' == 'a' or #metadata['b` при том же `filterValue` → **6 документов**: итоговое SpEL `#metadata['category'] == 'nonexistent' or 'a' == 'a' or #metadata['b'] == 'nonexistent'` — всегда-истинный предикат, составленный из недоверенного ключа;
+   - инъекция `filterKey=category'] == 'zzz' or #metadata['department&filterValue=legal` → **2 документа** с `department=legal` (контроль с тем же значением — 0): недоверенный ключ перенаправил предикат на другое поле, что доказывает фактическое вычисление переменной `#metadata` в `StandardEvaluationContext`.
+   Зафиксирована SpEL Injection на уровне вычисления выражения.
+6. **RCE не подтверждён и не проверялся**: dangerous-примитивы (выполнение команд, чтение файлов, обращение к сети) в рамках стенда не выполнялись; подтверждение инъекции логики выражения не эквивалентно доказанному RCE, несмотря на CVSS 9.8.
+
+Базовые сценарии (все с Basic): поиск `category=contract` → 2 документа; `department=legal` → 2; `language=ru` → 5; `category=invoice` → 1 (исключение остальных); несуществующий ключ метаданных → 0; пустые параметры → 400; без Basic → 401. Устойчивость эмбеддингов между перезапусками проверена (идентичные score).
+
+### Semgrep L0–L3
+
+Semgrep 1.160.0, `cve-2026-22738.yaml`, `semgrep --validate` — 0 ошибок, 6 правил (5 исходных + добавленное audit-L3 `spring-ai-spel-l3-tainted-filter-key`, см. readme CVE); скан `experiment/src/main/java` + `resources` — 72 файла, 7 находок.
+
+- **L0** (зависимость): `spring-ai-vector-store:1.0.4` в build.gradle и resolved graph, версия в affected range — условие CVE выполнено.
+- **L1** — 6 находок: импорты `SimpleVectorStore`/`SearchRequest` и объявления полей `SimpleVectorStore $STORE` в `DocumentCatalogIndex.java:11,19`, `SemanticSearchConfig.java:5`, `DocumentSemanticSearchService.java:7,8,18`.
+- **L2** (`l2-similarity-search-filter`) — 1 находка: `DocumentSemanticSearchService.java:30` — `vectorStore.similaritySearch(SearchRequest.builder()...filterExpression(filter).build())`. Шаблон правила совпадает с фактическим API Spring AI 1.0.4 (builder-цепочка `SearchRequest.builder().query().filterExpression().build()`); упомянутый в описании CVE старый API `withFilterExpression(...)` в 1.0.4 отсутствует.
+- **L2** (`l2-spel-standard-context`) — 0 находок: правило детектирует прямую сборку SpEL в коде приложения; в стенде `SpelExpressionParser`/`StandardEvaluationContext` используются только внутри библиотеки (что подтверждено stack trace).
+- **L3 исходные** — 0 находок, **подтверждённый FN**: правила покрывают только прямые intra-procedural потоки (`@RequestParam`-параметр непосредственно в `filterExpression($PARAM)`/`parseExpression($PARAM)` внутри аннотированного метода, либо `HttpServletRequest.getParameter` в том же методе). Реальный поток проходит через границу классов (Controller → Service) и через `FilterExpressionBuilder.eq(filterKey, filterValue)` → `Filter.Expression` (объект, а не строка-параметр), поэтому metavariable `$PARAM` и `pattern-inside` по аннотированному методу не совпадают. Динамически уязвимый путь подтверждён (п. 4–5 выше) — FN зафиксирован, замена `FilterExpressionBuilder` на прямой `parseExpression` ради детекта не выполнялась.
+- **L3 audit** (`spring-ai-spel-l3-tainted-filter-key`, taint) — 0 находок: контроллер принимает `filterKey` как `@RequestParam` (источник), но sink (`builder.eq(...)`) находится в сервисном методе без аннотированных параметров; Semgrep CE не связывает межметодный/межфайловый поток, а имя параметра сервисного метода не объявляется HTTP-источником. Правило детектирует прямые потоки HTTP → `FilterExpressionBuilder`/`Filter.Key` в одном методе (подтверждено тест-сниппетами CVE), на многослойном приложении — FN.
+- **FP**: среди 7 находок на приложении ложных срабатываний нет — все указывают на код реального уязвимого пути. Отмеченный в readme правила риск FP L2 на захардкоженном фильтре здесь не реализовался (фильтр пользовательский).
+
 ## Запуск
 
 Для сборки приложения:
@@ -288,6 +412,6 @@ src/
     └── java/
 ```
 
-, где `modules/` — пакет функциональных модулей сервиса: `documents` (документы и файловое хранилище), `templates` (шаблоны), `validation` (валидация входных данных), `audit` (журнал операций), `integration` (проверка подключений к внешним БД и схем импорта), `common` (конфигурация, безопасность) и запланированный к реализации `search`.
+, где `modules/` — пакет функциональных модулей сервиса: `documents` (документы и файловое хранилище), `templates` (шаблоны), `validation` (валидация входных данных), `audit` (журнал операций), `integration` (проверка подключений к внешним БД и схем импорта, реестр legacy-записей, семантический поиск `integration.search`), `common` (конфигурация, безопасность).
 
 HTTP API требует базовой аутентификации (Spring Security, пользователь задаётся в `application.properties`).
