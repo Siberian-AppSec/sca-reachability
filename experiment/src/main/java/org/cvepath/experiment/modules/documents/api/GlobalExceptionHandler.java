@@ -4,6 +4,7 @@ import org.cvepath.experiment.modules.documents.api.dto.ErrorResponse;
 import org.cvepath.experiment.modules.documents.service.DocumentNotFoundException;
 import org.cvepath.experiment.modules.documents.service.DocumentStorageException;
 import org.cvepath.experiment.modules.integration.domain.DatabaseConnectionCheckException;
+import org.cvepath.experiment.modules.integration.xmss.domain.XmssKeyImportException;
 import org.cvepath.experiment.modules.templates.service.TemplateNotFoundException;
 import org.cvepath.experiment.modules.templates.service.XsltTransformationException;
 import org.cvepath.experiment.modules.validation.InvalidDocumentMetadataException;
@@ -69,5 +70,11 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ErrorResponse> handleDatabaseConnectionCheck(DatabaseConnectionCheckException e) {
         return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
                 .body(new ErrorResponse(HttpStatus.BAD_GATEWAY.value(), e.getMessage()));
+    }
+
+    @ExceptionHandler(XmssKeyImportException.class)
+    public ResponseEntity<ErrorResponse> handleXmssKeyImport(XmssKeyImportException e) {
+        return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                .body(new ErrorResponse(HttpStatus.UNPROCESSABLE_ENTITY.value(), e.getMessage()));
     }
 }

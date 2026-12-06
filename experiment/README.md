@@ -22,6 +22,7 @@ Java-сервис для загрузки, обработки, хранения 
 - Реестр импортированных legacy-записей на Hibernate ORM 5.6 (`/integrations/legacy-records`)
 - Семантический поиск по каталогу документов с фильтрацией по метаданным (Spring AI `SimpleVectorStore`, `GET /integrations/semantic-search`)
 - Приём событий внешнего документооборота по устаревшему TCP-каналу архивной системы (Apache Camel MINA, `127.0.0.1:19073`, статус `GET /integrations/legacy-wire/status`)
+- Импорт приватных XMSS-ключей устаревшего механизма подписи архивных документов (Bouncy Castle 1.58, `POST /integrations/xmss/keys/import`)
 
 Запланировано (не реализовано): импорт/экспорт документов через внешние СУБД, обмен с партнёрскими системами.
 
@@ -541,6 +542,140 @@ Semgrep 1.160.0, `cve-2026-40473/cve-2026-40473.yaml` (правила не из�
 - Демонстрировались только безвредные payload (String, мусорные байты); RCE не проверялся (см. п. 8).
 - L2/L3 Semgrep-правила фиксируют только прямые вызовы — для данного сценария достижимости (вызов конвертера через Camel TypeConverter) статический анализ уровня L2/L3 даёт FN; фактический путь подтверждается динамической проверкой.
 
+## Импорт приватных XMSS-ключей (Bouncy Castle 1.58)
+
+Document Service импортирует приватные XMSS-ключи, использовавшиеся устаревшим механизмом подписи архивных документов: ключи выгружаются из внешней системы архивного хранения и передаются в Base64 для проверки и регистрации в сервисе. Секретный материал ключа в ответе не раскрывается и не сохраняется.
+
+### Зависимость
+
+```groovy
+implementation 'org.bouncycastle:bcprov-jdk15on:1.58'
+```
+
+- Точный GAV: **`org.bouncycastle:bcprov-jdk15on:1.58`** (единственный артефакт Bouncy Castle в проекте, транзитивных зависимостей не имеет).
+- Версия 1.58 входит в затронутый диапазон CVE-2018-1000613 (1.58 включительно, до 1.60); исправление — 1.60 (коммит bc-java `4092ede58da51af9a21e4825fbad0d9a3ef5a223`).
+- Разрешение runtimeClasspath: версии ранее зафиксированных библиотек не изменились (Logback 1.5.12, H2 2.0.204, Hibernate jakarta 5.6.15.Final, spring-ai-vector-store 1.0.4, commons-lang3 3.17.0, commons-text 1.9, log4j 1.2.17, janino 3.1.12, camel-mina 4.10.7, mina-core 2.2.4); bcprov добавлен без конфликтов (`dependencyInsight`: единственная запись `org.bouncycastle:bcprov-jdk15on:1.58`).
+- Совместимость с Java 17: артефакт скомпилирован для JDK 1.5+, классы XMSS не используют недоступные на 17 API (проверено компиляцией, запуском приложения и восстановлением ключа под JDK 17.0.21).
+
+### Архитектура
+
+Модуль `org.cvepath.experiment.modules.integration.xmss`:
+
+```text
+HTTP POST /integrations/xmss/keys/import (Basic-аутентификация)
+→ XmssKeyImportController (HTTP, валидация наличия поля)
+→ XmssKeyImportService (Base64-декодирование, проверка размера входных данных,
+                        параметры legacy-механизма: XMSS, высота 10, SHA-256)
+→ XMSSPrivateKeyParameters.Builder(params).withPrivateKey(byte[], params).build()   ← реальный API Bouncy Castle 1.58
+→ XMSSPrivateKeyParameters.<init>: разбор заголовка (index, seeds, root)
+→ XMSSUtil.deserialize(bdsStateBinary)   ← уязвимый код CVE-2018-1000613 (внутри библиотеки)
+→ new ObjectInputStream(...) → readObject()   ← без ObjectInputFilter и проверки класса
+→ (BDS) приведение типа после десериализации
+→ результат импорта без секретного материала (сводка: схема, высота, хэш, индекс, остаток подписей, размер)
+```
+
+- `api/XmssKeyImportController` — HTTP-слой (`/integrations/xmss/keys/import`), защищён HTTP Basic как остальные `/integrations/*` (без Basic — 401, SecurityConfig не менялся).
+- `api/dto/XmssKeyImportRequest`, `api/dto/XmssKeyImportResponse` — запрос (ключ в Base64) и ответ (только открытые параметры ключа).
+- `service/XmssKeyImportService` — бизнес-логика: Base64-декодирование, проверка размера (минимум 133 байта — заголовок 132 + непустое BDS-состояние; максимум 64 КиБ декодированных данных), передача байтов в штатный API восстановления ключа BC 1.58.
+- `domain/XmssKeyImportException` — ошибка восстановления ключа → HTTP 422 (обработчик добавлен в `GlobalExceptionHandler`).
+
+Приложение не создаёт `ObjectInputStream` и не вызывает `readObject()`: Java-десериализация выполняется целиком внутри библиотеки Bouncy Castle 1.58 (см. ниже).
+
+### Уязвимый механизм (по исходникам 1.58 и коммиту исправления)
+
+Путь восстановления приватного ключа из байтов в 1.58 — `XMSSPrivateKeyParameters.Builder.withPrivateKey(privateKey, params).build()` (метода `fromByteArray` в 1.58 **нет**; аналогичный путь есть у `XMSSMTPrivateKeyParameters.Builder` для XMSS^MT через `BDSStateMap`). Конструктор разбирает заголовок (`index || secretKeySeed || secretKeyPRF || publicSeed || root`), извлекает остаток байтов как сериализованное BDS-состояние и восстанавливает его:
+
+```java
+// org.bouncycastle.pqc.crypto.xmss.XMSSPrivateKeyParameters (1.58), строки 88-108
+byte[] bdsStateBinary = XMSSUtil.extractBytesAtOffset(privateKey, position, privateKey.length - position);
+BDS bdsImport = null;
+try {
+    bdsImport = (BDS)XMSSUtil.deserialize(bdsStateBinary);
+} catch (IOException e) { e.printStackTrace(); }        // ошибка печатается и глотается
+catch (ClassNotFoundException e) { e.printStackTrace(); }
+bdsImport.setXMSS(builder.xmss);                        // NPE при неудачной десериализации
+```
+
+```java
+// org.bouncycastle.pqc.crypto.xmss.XMSSUtil (1.58), строки 325-331
+public static Object deserialize(byte[] data) throws IOException, ClassNotFoundException {
+    ByteArrayInputStream in = new ByteArrayInputStream(data);
+    ObjectInputStream is = new ObjectInputStream(in);
+    return is.readObject();                             // без ObjectInputFilter, без проверки класса
+}
+```
+
+Сериализованное BDS-состояние — это Java-сериализованный объект: `readObject()` инстанцирует класс, выбранный байтами входного ключа, ещё до приведения к `BDS` (CWE-470: класс из недоверенных данных выбирается без валидации). Исправление в 1.60 (коммит `4092ede`) добавило в `deserialize(byte[], Class)` проверку `clazz.isInstance(obj)` и остатка потока, а ошибки импорта — `IllegalArgumentException` вместо `printStackTrace`/NPE.
+
+### API
+
+`POST /integrations/xmss/keys/import` — тело `{"keyBase64": "<приватный XMSS-ключ в Base64>"}`. Требуется Basic-аутентификация. Ответ содержит статус и открытые параметры ключа:
+
+```bash
+curl -u admin:experiment -H "Content-Type: application/json" \
+  -d @valid-key.json http://127.0.0.1:8080/integrations/xmss/keys/import
+```
+
+```json
+{
+  "status": "IMPORTED",
+  "scheme": "XMSS",
+  "treeHeight": 10,
+  "digest": "SHA-256",
+  "index": 0,
+  "remainingSignatures": 1024,
+  "keySizeBytes": 2318
+}
+```
+
+Ошибки:
+
+- пустое `keyBase64`, некорректный Base64, размер меньше 133 / больше 64 КиБ байт — HTTP 400 с описанием (без stack trace);
+- ключ не восстановился библиотекой (повреждённые данные, подмена класса в BDS-состоянии, несовпадение параметров механизма подписи) — HTTP 422 с кратким описанием; детали (класс исключения и стек) — только в журнале приложения;
+- без Basic-аутентификации — 401.
+
+### Результаты исследования CVE-2018-1000613
+
+CVE-2018-1000613 (CWE-470, unsafe reflection): десериализация приватных XMSS/XMSS^MT-ключей Bouncy Castle 1.58 позволяет специально сформированному ключу содержать ссылки на неожидаемые классы, которые загружаются из classpath приложения. Разграничение уровней доказанности:
+
+1. **Уязвимая зависимость присутствует**: `org.bouncycastle:bcprov-jdk15on:1.58` в build.gradle и resolved runtimeClasspath (`dependencyInsight`), версия в затронутом диапазоне (1.58 до 1.60).
+2. **Используется реальный путь восстановления ключа из байтов**: `XMSSPrivateKeyParameters.Builder(params).withPrivateKey(keyBytes, params).build()` — единственный публичный API импорта приватного XMSS-ключа в 1.58 (подтверждено по исходникам артефакта; тест самого исправления использует тот же вызов).
+3. **Байты ключа контролируются входом приложения**: `keyBase64` приходит из HTTP-запроса (`@RequestBody`), декодируется `Base64.getDecoder().decode` и без преобразования содержимого передаётся в восстановление ключа. Проверки приложения — только размер; содержимое сериализованного BDS-состояния не проверяется.
+4. **Внутренняя десериализация достигается** — два независимых доказательства:
+   - jdb (JDWP, JDK 17.0.21): `stop in org.bouncycastle.pqc.crypto.xmss.XMSSUtil.deserialize` — срабатывание на HTTP-потоке Tomcat при импорте корректного ключа, стек `XMSSUtil.deserialize ← XMSSPrivateKeyParameters.<init> ← XMSSPrivateKeyParameters$Builder.build ← XmssKeyImportService.importPrivateKey ← XmssKeyImportController.importKey ← DispatcherServlet`; затем `stop in java.io.ObjectInputStream.readObject()` — срабатывание внутри того же вызова, стек `ObjectInputStream.readObject ← XMSSUtil.deserialize ← XMSSPrivateKeyParameters.<init> ← … ← контроллер`;
+   - стеки в журнале приложения при повреждённом ключе: BC 1.58 печатает исключение десериализации сам (`printStackTrace` в catch): `StreamCorruptedException ← readStreamHeader ← ObjectInputStream.<init> ← XMSSUtil.deserialize ← XMSSPrivateKeyParameters.<init> ← Builder.build ← XmssKeyImportService ← XmssKeyImportController ← …`.
+5. **Класс объекта выбирается байтами входа без валидации (ядро CWE-470)**: в слот BDS-состояния корректного заголовка подставлен Java-сериализованный безвредный `java.util.LinkedHashMap` (не gadget, без побочных эффектов) — `readObject()` внутри библиотеки инстанцирует его, и лишь после этого приведение `(BDS)` падает с `ClassCastException: class java.util.LinkedHashMap cannot be cast to class org.bouncycastle.pqc.crypto.xmss.BDS` (HTTP 422). В 1.60 тот же вход отвергается проверкой `isInstance` в `deserialize`.
+6. **RCE не подтверждён и не проверялся**: по условиям эксперимента отправлялись только безопасные данные (ключ, созданный самим BC 1.58; мусорные/обрезанные байты; безвредный `LinkedHashMap`). Gadget-цепочки, ysoserial, payload с побочными эффектами (команды, файлы, сеть) не использовались. Успешное восстановление корректного ключа доказывает достижимость уязвимого пути (байты HTTP-входа достигают нефильтрованного `ObjectInputStream.readObject` внутри BC 1.58), но не эксплуатацию.
+
+Динамическая проверка (все пункты):
+
+1. Тестовый ключ создан самим Bouncy Castle 1.58 (`XMSS.generateKeys()`, параметры стенда: высота 10, SHA-256), экспортирован (`exportPrivateKey()`, 2318 байт = заголовок 132 + сериализованное BDS 2186) и передан в Base64 через HTTP-эндпоинт.
+2. Корректный ключ импортируется: HTTP 200 `{"status":"IMPORTED",...,"index":0,"keySizeBytes":2318}` — реальный путь восстановления ключа выполнен.
+3. jdb: достижение `XMSSUtil.deserialize` и `ObjectInputStream.readObject` из HTTP-запроса (стеки в п. 4 выше).
+4. Повреждённый ключ (мусор вместо BDS-состояния): внутри библиотеки `StreamCorruptedException: invalid stream header`, BC 1.58 глотает ошибку (printStackTrace) и падает NPE на `bdsImport.setXMSS`; приложение возвращает HTTP 422 с кратким описанием, сервис продолжает работать.
+5. Обрезанный ключ (половина сериализованного BDS): `EOFException` в `readObject` внутри библиотеки (printStackTrace BC), NPE, HTTP 422.
+6. Подмена класса в BDS-слоте (безвредный LinkedHashMap): объект инстанцируется библиотекой, `ClassCastException`, HTTP 422.
+7. Некорректные входные данные HTTP-уровня: пустое поле — 400; не-Base64 — 400; меньше 133 байт — 400; без Basic — 401.
+8. Регрессия остальных сценариев на том же запуске: `/healthz/admin` без Basic — 200 (CVE-2026-22731), `/integrations/databases/check` — 200, `/integrations/schemas/validate` — 200, `/integrations/semantic-search` — 200, `/integrations/legacy-wire/status` — 200, TCP listener MINA — LISTEN 127.0.0.1:19073.
+
+### Semgrep L0–L3
+
+Semgrep 1.160.0, `cve-2018-1000613/cve-2018-1000613.yaml` (правила не изменялись; `semgrep --validate` — 0 ошибок, 3 правила; собственные тест-сниппеты CVE проходят 3/3), скан `experiment/src/main` — **3 находки**.
+
+- **L0** (зависимость): `org.bouncycastle:bcprov-jdk15on:1.58` в build.gradle и resolved graph, версия в affected range — условие CVE выполнено.
+- **L1** (`bc-xmss-l1-imports-types`) — 3 находки, все TP: импорты `org.bouncycastle.pqc.crypto.xmss.XMSSParameters` и `...xmss.XMSSPrivateKeyParameters` (`XmssKeyImportService.java:6,7`) и тип `XMSSPrivateKeyParameters` (`XmssKeyImportService.java:71`) — код реального уязвимого пути.
+- **L2** (`bc-xmss-l2-pk-deser-api`) — 0 находок, **подтверждённый FN**: правило ищет `XMSSPrivateKeyParameters.fromByteArray($BYTES)` / `XMSSMTPrivateKeyParameters.fromByteArray($BYTES)` / `PrivateKeyFactory.createKey` / `PrivateKeyInfo.getInstance` / JCA-маршрут `KeyFactory("XMSS") + generatePrivate(PKCS8EncodedKeySpec)`. Фактический путь библиотеки 1.58 — `new XMSSPrivateKeyParameters.Builder(params).withPrivateKey(bytes, params).build()`; метод `fromByteArray` в 1.58 не существует вовсе (проверено по исходникам артефакта) — шаблон правила соответствует API более поздних версий BC/предположению автора правила, а не фактическому пути 1.58. Десериализация реально происходит (jdb, стеки), но в шаблоны L2 не попадает. Приложение ради срабатываний не менялось.
+- **L3** (`bc-xmss-l3-taint-pk-deser`, taint) — 0 находок, **подтверждённый FN**: источники в правиле покрывают и фактические входы (`@RequestBody` в контроллере, `java.util.Base64.getDecoder().decode($X)` в сервисе), но все синки (`fromByteArray`, `PrivateKeyFactory.createKey`, `PrivateKeyInfo.getInstance`, `generatePrivate(new PKCS8EncodedKeySpec(...))`) не соответствуют фактическому синку 1.58 — вызову `withPrivateKey` Builder-а. Дополнительно поток проходит через границу методов (Controller → Service → Builder), что Semgrep CE внутри одного метода не связывает. Уязвимый путь подтверждён динамически; замена Builder-а на `parseExpression`-подобный прямой вызов ради детекта не выполнялась.
+- **FP**: не выявлены (все 3 находки указывают на код реального уязвимого пути).
+
+### Ограничения эксперимента
+
+- Импорт не сохраняет ключ (проверка и сводка в памяти ответа); персистентности секретного материала нет — ни в БД, ни в логах (журнальные записи содержат только индекс, размер и класс ошибки).
+- Параметры механизма подписи фиксированы (XMSS, высота 10, SHA-256); ключ с другими параметрами отвергается на `BDS.setXMSS` (wrong height). XMSS^MT-ветка уязвимости (`XMSSMTPrivateKeyParameters` + `BDSStateMap`) в приложении не задействована — в 1.58 она проходит через тот же нефильтрованный `XMSSUtil.deserialize`.
+- HTTP-слой защищён Basic-аутентификацией; экспозиция эндпоинта недоверенным сетям при уязвимой версии bcprov означает достижимость десериализации для аутентифицированного отправителя.
+- Успешное восстановление корректного ключа не доказывает эксплуатацию: подтверждена достижимость нефильтрованной Java-десериализации внутри BC 1.58 из HTTP-входа; RCE не воспроизводился и не считается подтверждённым (CVSS/CWE предполагают инстанцирование unexpected-классов из classpath; единственная подмена класса выполнялась безвредным `LinkedHashMap`).
+- L2/L3 Semgrep-правила этой CVE ищут API (`fromByteArray`, JCA-маршрут), отсутствующие в 1.58, и не покрывают фактический Builder-путь: статический анализ уровней L2/L3 даёт FN; фактический путь подтверждается динамической проверкой.
+
 ## Запуск
 
 Для сборки приложения:
@@ -574,6 +709,6 @@ src/
     └── java/
 ```
 
-, где `modules/` — пакет функциональных модулей сервиса: `documents` (документы и файловое хранилище), `templates` (шаблоны), `validation` (валидация входных данных), `audit` (журнал операций), `integration` (проверка подключений к внешним БД и схем импорта, реестр legacy-записей, семантический поиск `integration.search`, устаревший TCP-канал `integration.mina`), `common` (конфигурация, безопасность).
+, где `modules/` — пакет функциональных модулей сервиса: `documents` (документы и файловое хранилище), `templates` (шаблоны), `validation` (валидация входных данных), `audit` (журнал операций), `integration` (проверка подключений к внешним БД и схем импорта, реестр legacy-записей, семантический поиск `integration.search`, устаревший TCP-канал `integration.mina`, импорт XMSS-ключей `integration.xmss`), `common` (конфигурация, безопасность).
 
 HTTP API требует базовой аутентификации (Spring Security, пользователь задаётся в `application.properties`).
