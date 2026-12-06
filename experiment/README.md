@@ -21,6 +21,7 @@ Java-сервис для загрузки, обработки, хранения 
 - Служебный статус подсистемы импорта под дополнительным путём health-группы (`GET /healthz/admin`)
 - Реестр импортированных legacy-записей на Hibernate ORM 5.6 (`/integrations/legacy-records`)
 - Семантический поиск по каталогу документов с фильтрацией по метаданным (Spring AI `SimpleVectorStore`, `GET /integrations/semantic-search`)
+- Приём событий внешнего документооборота по устаревшему TCP-каналу архивной системы (Apache Camel MINA, `127.0.0.1:19073`, статус `GET /integrations/legacy-wire/status`)
 
 Запланировано (не реализовано): импорт/экспорт документов через внешние СУБД, обмен с партнёрскими системами.
 
@@ -379,6 +380,167 @@ Semgrep 1.160.0, `cve-2026-22738.yaml`, `semgrep --validate` — 0 ошибок,
 - **L3 audit** (`spring-ai-spel-l3-tainted-filter-key`, taint) — 0 находок: контроллер принимает `filterKey` как `@RequestParam` (источник), но sink (`builder.eq(...)`) находится в сервисном методе без аннотированных параметров; Semgrep CE не связывает межметодный/межфайловый поток, а имя параметра сервисного метода не объявляется HTTP-источником. Правило детектирует прямые потоки HTTP → `FilterExpressionBuilder`/`Filter.Key` в одном методе (подтверждено тест-сниппетами CVE), на многослойном приложении — FN.
 - **FP**: среди 7 находок на приложении ложных срабатываний нет — все указывают на код реального уязвимого пути. Отмеченный в readme правила риск FP L2 на захардкоженном фильтре здесь не реализовался (фильтр пользовательский).
 
+## Устаревший TCP-канал обмена метаданными (Apache Camel MINA)
+
+Document Service принимает сообщения от внутренней архивной системы по TCP через компонент Apache Camel MINA. Устаревший протокол передаёт каждое событие внешнего документооборота (например, регистрацию записи в архиве) как Java-сериализованный объект; лабораторный формат — сериализованный String вида `ARCHIVE_EVENT:DOCUMENT_REGISTERED:DOC-001`. Это исследуемый legacy-механизм, а не рекомендуемый способ построения новых интеграций.
+
+### Зависимость
+
+```groovy
+implementation platform('org.apache.camel:camel-bom:4.10.7')
+implementation 'org.apache.camel:camel-core'
+implementation 'org.apache.camel:camel-mina'
+```
+
+- Точный GAV: **`org.apache.camel:camel-mina:4.10.7`** (транзитивно `org.apache.mina:mina-core:2.2.4`, `camel-util-json:4.10.7`).
+- Версия 4.10.7 входит в затронутый диапазон CVE-2026-40473 (3.0.0 — до 4.14.6); исправления — 4.14.6 / 4.18.2 / 4.20.0.
+- `camel-spring-boot-starter` не используется: обычный `DefaultCamelContext` встроен в жизненный цикл Spring Boot через bean-методы `initMethod = "start"` / `destroyMethod = "stop"` в `LegacyMinaConfiguration`.
+- Разрешение runtimeClasspath: версии ранее зафиксированных зависимостей не изменились (Logback 1.5.12, H2 2.0.204, Hibernate jakarta 5.6.15.Final, spring-ai-vector-store 1.0.4, commons-lang3 3.17.0, commons-text 1.9, log4j 1.2.17, janino 3.1.12). Camel привнёс только новые артефакты `org.apache.camel:*` (все 4.10.7), `mina-core 2.2.4` и аддитивные `commons-codec 1.17.2`, `victools/jsonschema-generator 4.37.0`, `jaxb-runtime 4.0.5` и др.; конфликтов разрешено два, оба в пользу уже используемых версий: `jackson-dataformat-yaml 2.18.4 → 2.18.3` (правило BOM Boot) и `commons-codec 1.18.0 → 1.17.2` (правило BOM Boot).
+
+### Архитектура
+
+Модуль `org.cvepath.experiment.modules.integration.mina`:
+
+```text
+внутренняя архивная система (TCP client)
+→ Camel MINA consumer (MinaConsumer, NioSocketAcceptor, 127.0.0.1:19073)
+→ LegacyMinaFrameCodecFactory (только фреймирование байтов, без десериализации)
+→ IoBuffer (тело сообщения маршрута)
+→ Camel TypeConverter: Exchange.getIn().getBody(ObjectInput.class)
+→ MinaConverter.toObjectInput(IoBuffer)  ← уязвимый код CVE-2026-40473
+→ ObjectInputStream (без ObjectInputFilter)
+→ ObjectInput.readObject()
+→ LegacyMinaMessageService (проверка типа/формата после readObject, счётчик, lastEventId)
+→ GET /integrations/legacy-wire/status (наблюдение, Basic)
+```
+
+- `config/LegacyMinaConfiguration` — Spring-конфигурация: `SimpleRegistry` c bean-ом codec `legacyMinaFrameCodec`, `DefaultCamelContext` (имя `legacy-mina-wire`), запуск/остановка вместе со Spring Boot.
+- `route/LegacyMinaRoute` — `RouteBuilder`: endpoint + processor (проверка типа тела, преобразование через TypeConverter, `readObject()`, делегирование сервису).
+- `codec/LegacyMinaFrameCodecFactory` — транспортный codec фреймирования.
+- `service/LegacyMinaMessageService` — обработка события, состояние в памяти.
+- `api/LegacyMinaStatusController` + DTO — HTTP-статус канала.
+
+URI endpoint-а (только loopback, отдельный порт лабораторного канала):
+
+```text
+mina:tcp://127.0.0.1:19073?sync=false&allowDefaultCodec=false&codec=#legacyMinaFrameCodec
+```
+
+### Фреймирование и отключение default codec
+
+У Camel MINA по умолчанию включён `ObjectSerializationCodecFactory` (параметр `allowDefaultCodec`): он десериализует Java-объекты **ещё до маршрута**, на транспортном уровне. Такой путь — десериализация средствами Apache MINA — не является сценарием CVE-2026-40473, поэтому `allowDefaultCodec=false`.
+
+Кастомный codec `legacyMinaFrameCodec` выполняет только фреймирование байтов:
+
+- кадр = 4-байтовый big-endian префикс длины полезной нагрузки + полезная нагрузка (лимит 1 МиБ);
+- декодер (на базе `CumulativeProtocolDecoder`) накапливает TCP-фрагменты, выделяет полные кадры и передаёт полезную нагрузку в маршрут как `IoBuffer` — без создания `ObjectInputStream`, `readObject()` и любой интерпретации байтов;
+- кодер собирает исходящие сообщения в такой же кадр; поддерживает только байтовые типы (`byte[]`, `IoBuffer`).
+
+Необходимость фреймирования подтверждена экспериментом (временная конфигурация `sync=false&allowDefaultCodec=false` без codec): одиночная малая запись приходила одним `IoBuffer`, но запись сериализованных байтов, разбитая на две части с паузой, порождала в маршруте частичный кадр (24 из 49 байт) и `EOFException` в `readObject()` — TCP не сохраняет границы сообщений. Codec делает границы детерминированными, сохраняя тело сообщения как необработанный `IoBuffer`.
+
+### MinaConverter (уязвимый механизм)
+
+Исходник `org.apache.camel.component.mina.MinaConverter` из `camel-mina-4.10.7.jar` (MinaConverter.java:59-62):
+
+```java
+@Converter
+public static ObjectInput toObjectInput(IoBuffer buffer) throws IOException {
+    InputStream is = toInputStream(buffer);   // buffer.asInputStream()
+    return new ObjectInputStream(is);         // без ObjectInputFilter
+}
+```
+
+Конвертер регистрируется `MinaConverterLoader` (SPI `META-INF/services/org/apache/camel/TypeConverterLoader`) в реестре Camel как пара типов (IoBuffer → ObjectInput). Маршрут вызывает `Exchange.getIn().getBody(ObjectInput.class)` — преобразование выполняет именно этот конвертер из встроенного JAR компонента, после чего маршрут вызывает `readObject()`. Приложение не создаёт `ObjectInputStream` вручную и не копирует `MinaConverter`.
+
+### Отправка безопасного сериализованного сообщения
+
+Локальный клиент (вне проекта, только для ручной проверки):
+
+```java
+ByteArrayOutputStream payload = new ByteArrayOutputStream();
+try (ObjectOutputStream objects = new ObjectOutputStream(payload)) {
+    objects.writeObject("ARCHIVE_EVENT:DOCUMENT_REGISTERED:DOC-001");
+}
+try (Socket socket = new Socket("127.0.0.1", 19073)) {
+    DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+    out.writeInt(payload.size());   // префикс длины кадра
+    out.write(payload.toByteArray());
+    out.flush();
+}
+```
+
+### HTTP endpoint статуса
+
+`GET /integrations/legacy-wire/status` — только наблюдение, сырые сериализованные данные не возвращаются; защищён HTTP Basic как остальные `/integrations/*` (без Basic — 401, SecurityConfig не менялся, permitAll не добавлялся):
+
+```bash
+curl -u admin:experiment http://127.0.0.1:8080/integrations/legacy-wire/status
+```
+
+```json
+{
+  "component": "camel-mina-legacy-wire",
+  "listeningAddress": "127.0.0.1",
+  "port": 19073,
+  "receivedMessages": 3,
+  "failedMessages": 1,
+  "lastEventId": "DOC-003",
+  "lastError": null
+}
+```
+
+HTTP Basic защищает только HTTP endpoint. TCP listener Camel MINA не имеет аутентификации протокола: он доступен лишь на 127.0.0.1 (loopback), что является лабораторным ограничением, а не защитой.
+
+### Результаты исследования CVE-2026-40473
+
+CVE-2026-40473 (CAMEL-23319, CWE-502): `MinaConverter.toObjectInput(IoBuffer)` создаёт `ObjectInputStream` из сетевых данных без `ObjectInputFilter`. Затронуты camel-mina 3.0.0–4.14.6 / 4.15.0–4.18.2 / 4.19.0–4.20.0.
+
+Разграничение уровней доказанности:
+
+1. **Уязвимая зависимость присутствует**: `org.apache.camel:camel-mina:4.10.7` в resolved runtimeClasspath (`./gradlew dependencies --configuration runtimeClasspath`), версия в затронутом диапазоне; `Apache Camel 4.10.7 (legacy-mina-wire) is starting` в логе.
+2. **MINA consumer действительно принимает сетевые данные**: TCP listener привязан — `MinaConsumer: Bound to server address: /127.0.0.1:19073`; соединение и данные приходят от локального TCP-клиента (`ss -ltn`: LISTEN 127.0.0.1:19073).
+3. **Данные попадают в IoBuffer**: лог маршрута `Тело сообщения: IoBuffer (класс org.apache.mina.core.buffer.SimpleBufferAllocator$SimpleBuffer), remaining=48 байт, position=0` — в маршрут попадает необработанный IoBuffer, а не десериализованный объект (с default codec тело было бы уже готовым объектом — этот путь отключён `allowDefaultCodec=false`).
+4. **Выполняется MinaConverter.toObjectInput()** — два независимых доказательства:
+   - jdb (JDWP, `stop in org.apache.camel.component.mina.MinaConverter.toObjectInput`): срабатывание breakpoint-а на потоке MINA; стек: `MinaConverter.toObjectInput ← MinaConverterLoader.lambda ← SimpleTypeConverter.convertTo ← CoreTypeConverterRegistry.convertTo ← MessageSupport.getBody ← LegacyMinaRoute ← CamelInternalProcessor/Pipeline ← MinaConsumer$ReceiveHandler.messageReceived ← MINA filter chain ← executor` — от сетевого потока до уязвимого метода;
+   - исключение при некорректной полезной нагрузке: `TypeConversionException ... caused by java.io.StreamCorruptedException` со кадром `at org.apache.camel.component.mina.MinaConverter.toObjectInput(MinaConverter.java:62) ~[camel-mina-4.10.7.jar:4.10.7]` — конвертер вызывается реестром Camel при `getBody(ObjectInput.class)`.
+5. **Выполняется ObjectInputStream.readObject()**: jdb `stop in java.io.ObjectInputStream.readObject()` — срабатывание сразу после возврата конвертера, стек `ObjectInputStream.readObject ← LegacyMinaRoute.deserializeAndHandle ← ... ← MinaConsumer$ReceiveHandler.messageReceived`; успешная десериализация подтверждается логом `readObject() вернул java.lang.String` и обработанным событием (`DOC-001`).
+6. **Фильтрация классов отсутствует**: в логе `ObjectInputFilter: instance=null, global (jdk.serialFilter)=null`; в jdb на фактическом экземпляре потока `this.getObjectInputFilter() = null`. Глобальный JVM-фильтр в стенде не задан (и ради эксперимента не отключался).
+7. **Небезопасная десериализация подтверждена**: сетевые байты из реального TCP-соединения достигают `new ObjectInputStream(...)` внутри уязвимого конвертера и десериализуются через `readObject()` без фильтрации; проверка типа/формата события в сервисе выполняется уже после `readObject()` и не устраняет первопричину.
+8. **RCE не подтверждался**: в рамках стенда отправлялись только безопасные payload — сериализованный `java.lang.String` и кадр с некорректными байтами; gadget-классы, ysoserial, payload с командами/файлами/сетью не использовались. Достижение `readObject()` подтверждено, произвольное выполнение кода не проверялось.
+
+Динамическая проверка (все пункты):
+
+1. TCP listener запускается (лог + `ss -ltn`, только 127.0.0.1).
+2. Сериализованный String принимается (событие обработано).
+3. Сырой body — `IoBuffer` (п. 3 выше).
+4. Camel TypeConverter вызывается (`TypeConverterRegistry: конвертер IoBuffer -> ObjectInput: SimpleTypeConverter`; `getBody(ObjectInput.class)`).
+5. `MinaConverter.toObjectInput()` выполняется (jdb + stack trace исключения).
+6. `ObjectInput.readObject()` выполняется (jdb + результат).
+7. Событие обрабатывается (счётчик, lastEventId).
+8. HTTP status растёт (`receivedMessages` 0→3 в серии тестов).
+9. Некорректные данные (мусорная полезная нагрузка кадра, битый кадр/фрагментация) обрабатываются без падения сервиса: ошибки фиксируются (`failedMessages`, `lastError`), соединение закрывается, приложение продолжает работать.
+10. Порт освобождается при остановке: shutdown hook → `CamelContext stop` → `MinaConsumer: Unbinding from server address: /127.0.0.1:19073` → `ss -ltn` подтверждает освобождение.
+
+Семантика InOut endpoint-а: после обработки consumer возвращает отправителю эхо-кадр с исходной полезной нагрузкой (ответ маршрута — `byte[]`, кодируемый фреймирующим codec-ом; MINA `ProtocolCodecFilter` пропускает `IoBuffer` без кодирования — поэтому ответ формируется как `byte[]`).
+
+### Semgrep L0–L3
+
+Semgrep 1.160.0, `cve-2026-40473/cve-2026-40473.yaml` (правила не изменялись), `semgrep --validate` — 0 ошибок, 3 правила; скан `experiment/src/main/java` + `resources` — 81 файл, **2 находки**.
+
+- **L0** (зависимость): `org.apache.camel:camel-mina:4.10.7` в build.gradle и resolved graph, версия в affected range — условие CVE выполнено.
+- **L1** (`CVE-2026-40473-L1-import`) — 2 находки: `import org.apache.mina.core.buffer.IoBuffer` в `LegacyMinaFrameCodecFactory.java:13` и `LegacyMinaRoute.java:10`. Оба TP: код работает с реальными IoBuffer из camel-mina. Второй шаблон L1 (`import org.apache.camel.component.mina.MinaConsumer`) — 0 находок: приложение не импортирует MinaConsumer (route строится через RouteBuilder) — ожидаемое ограничение правила.
+- **L2** (`CVE-2026-40473-L2-methods`) — 0 находок: правило ищет прямой вызов `MinaConverter.toObjectInput($BUFFER)`, в приложении конвертер вызывается неявно через Camel TypeConverter (`getBody(ObjectInput.class)` → реестр конвертеров). **Подтверждённый FN**: динамическая проверка доказывает фактический вызов (jdb, stack trace). Прямой вызов не добавлялся ради Semgrep.
+- **L3** (`CVE-2026-40473-L3-unsafe-deserialization`) — 0 находок: правило ожидает явно видимую intra-procedural цепочку `ObjectInputStream $OIS = MinaConverter.toObjectInput($BUFFER); ... $OIS.readObject()` внутри методов-обработчиков MINA; реальный поток проходит через Camel API (реестр конвертеров, границу методов и классов). **Подтверждённый FN**: уязвимый путь подтверждён динамически, код приложения не менялся ради детекта.
+- **FP**: не выявлены (обе L1-находки указывают на код реального уязвимого пути).
+
+### Ограничения эксперимента
+
+- TCP listener без аутентификации протокола доступен только на loopback (127.0.0.1) — лабораторное ограничение; в реальном развертывании экспозиция MINA-порта недоверенным сетям при уязвимой версии camel-mina означает достижимость CVE без аутентификации.
+- Состояние канала (счётчики, lastEventId) хранится в памяти и сбрасывается при перезапуске; в основную БД ничего не записывается.
+- Отправка некорректных данных закрывает TCP-сессию (ошибка фреймирования/десериализации), приложение продолжает работать; повторные соединения обрабатываются.
+- Демонстрировались только безвредные payload (String, мусорные байты); RCE не проверялся (см. п. 8).
+- L2/L3 Semgrep-правила фиксируют только прямые вызовы — для данного сценария достижимости (вызов конвертера через Camel TypeConverter) статический анализ уровня L2/L3 даёт FN; фактический путь подтверждается динамической проверкой.
+
 ## Запуск
 
 Для сборки приложения:
@@ -412,6 +574,6 @@ src/
     └── java/
 ```
 
-, где `modules/` — пакет функциональных модулей сервиса: `documents` (документы и файловое хранилище), `templates` (шаблоны), `validation` (валидация входных данных), `audit` (журнал операций), `integration` (проверка подключений к внешним БД и схем импорта, реестр legacy-записей, семантический поиск `integration.search`), `common` (конфигурация, безопасность).
+, где `modules/` — пакет функциональных модулей сервиса: `documents` (документы и файловое хранилище), `templates` (шаблоны), `validation` (валидация входных данных), `audit` (журнал операций), `integration` (проверка подключений к внешним БД и схем импорта, реестр legacy-записей, семантический поиск `integration.search`, устаревший TCP-канал `integration.mina`), `common` (конфигурация, безопасность).
 
 HTTP API требует базовой аутентификации (Spring Security, пользователь задаётся в `application.properties`).
