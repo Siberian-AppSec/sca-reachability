@@ -23,6 +23,7 @@ Java-сервис для загрузки, обработки, хранения 
 - Семантический поиск по каталогу документов с фильтрацией по метаданным (Spring AI `SimpleVectorStore`, `GET /integrations/semantic-search`)
 - Приём событий внешнего документооборота по устаревшему TCP-каналу архивной системы (Apache Camel MINA, `127.0.0.1:19073`, статус `GET /integrations/legacy-wire/status`)
 - Импорт приватных XMSS-ключей устаревшего механизма подписи архивных документов (Bouncy Castle 1.58, `POST /integrations/xmss/keys/import`)
+- Запрос метаданных внешнего архива через устаревший HTTPS-шлюз на BCJSSE с диагностикой TLS-соединения (`POST /integrations/archive-gateway/metadata`, статусы `GET /integrations/archive-gateway/status`)
 
 Запланировано (не реализовано): импорт/экспорт документов через внешние СУБД, обмен с партнёрскими системами.
 
@@ -675,6 +676,107 @@ Semgrep 1.160.0, `cve-2018-1000613/cve-2018-1000613.yaml` (правила не �
 - HTTP-слой защищён Basic-аутентификацией; экспозиция эндпоинта недоверенным сетям при уязвимой версии bcprov означает достижимость десериализации для аутентифицированного отправителя.
 - Успешное восстановление корректного ключа не доказывает эксплуатацию: подтверждена достижимость нефильтрованной Java-десериализации внутри BC 1.58 из HTTP-входа; RCE не воспроизводился и не считается подтверждённым (CVSS/CWE предполагают инстанцирование unexpected-классов из classpath; единственная подмена класса выполнялась безвредным `LinkedHashMap`).
 - L2/L3 Semgrep-правила этой CVE ищут API (`fromByteArray`, JCA-маршрут), отсутствующие в 1.58, и не покрывают фактический Builder-путь: статический анализ уровней L2/L3 даёт FN; фактический путь подтверждается динамической проверкой.
+
+## Запрос метаданных внешнего архива по HTTPS (BCJSSE, изолированный раннер)
+
+Document Service обращается к устаревшему HTTPS-шлюзу внешнего архива документов по доменному имени и устанавливает TLS-соединение через JSSE-провайдер Bouncy Castle (BCJSSE) — уязвимую версию CVE-2024-34447. Для лабораторной проверки соединение замыкается на локальный эмулятор шлюза (`127.0.0.1`, отдельный порт) с локально созданным тестовым CA.
+
+### Зависимости и изоляция classpath
+
+Уязвимая версия BCJSSE — **`org.bouncycastle:bctls-jdk18on:1.77`** (BC TLS 1.0.18). Примечание: в advisory и правилах упоминается `bctls-jdk15on`, но линейка `jdk15on` закончилась на 1.70 — с 1.71 BCJSSE поставляется как `bctls-jdk18on` (требует `bcprov-jdk18on` и `bcutil-jdk18on` той же версии; POM bctls не объявляет bcpkix — он добавлен явно для генерации тестовых сертификатов). Исправленный выпуск для сравнения — `bctls-jdk18on:1.78` (BC TLS 1.0.19) с `bcprov/bcpkix/bcutil-jdk18on:1.78`.
+
+BCJSSE 1.77/1.78 **не может** находиться в runtimeClasspath приложения: там зафиксирован `bcprov-jdk15on:1.58` (сценарий CVE-2018-1000613), а классы `org.bouncycastle.*` двух выпусков в одном JVM конфликтуют (тихое разрешение «первым в classpath»). Поэтому:
+
+- основной runtimeClasspath не изменён (единственный BC-артефакт — `bcprov-jdk15on:1.58`);
+- раннер BCJSSE — отдельный source set `src/tls-lab/java` (`org.cvepath.experiment.tlslab.TlsLabRunner`) со своим classpath;
+- Gradle-конфигурации: `tlsLabImplementation` (bctls/bcpkix 1.77) и отдельная `bcjsseFixed` (1.78), не подключённая ни к одному classpath приложения;
+- задача `prepareTlsLab` (входит в `build`/`bootJar`) собирает `build/tls-lab/`: `classes` (раннер), `lib-vulnerable` (четыре jar 1.77), `lib-fixed` (четыре jar 1.78);
+- сервис приложения запускает раннер отдельным JVM-процессом (`ProcessBuilder`, classpath `build/tls-lab/classes:build/tls-lab/lib-<набор>/*`), выбирая набор библиотек сценарием.
+
+Второй Spring Boot-сервис не создавался: бизнес-логика (запрос метаданных, обработка ответа, диагностика) осталась в модуле приложения, изолирован только TLS-клиент.
+
+### Архитектура
+
+```text
+POST /integrations/archive-gateway/metadata {"scenario":"A|B|C|D"} (Basic-аутентификация)
+→ ArchiveGatewayTlsController → ArchiveGatewayTlsService
+→ отдельный JVM-процесс (java -cp build/tls-lab/classes:build/tls-lab/lib-vulnerable/*):
+   TlsLabRunner
+   ├─ LabCertificates: локальный тестовый CA + два сертификата шлюза (PKCS12, data/tls-lab)
+   ├─ LabGatewayServer: эмулятор шлюза архива, SunJSSE, только 127.0.0.1:0, метаданные JSON
+   └─ BcjsseArchiveClient:
+       Security.insertProviderAt(new BouncyCastleProvider(), 1)
+       Security.insertProviderAt(new BouncyCastleJsseProvider(), 2)     ← BCJSSE (версия из classpath)
+       SSLContext.getInstance("TLS", "BCJSSE") + TrustManagerFactory PKIX/BCJSSE (truststore лаб. CA)
+       ├─ режим https-url: HttpsURLConnection + setSSLSocketFactory(BCJSSE)   ← сценарий advisory
+       └─ режим explicit-socket: factory.createSocket("localhost", port) + EIA "HTTPS"
+→ JSON-отчёт раннера (маркеры TLS-LAB-JSON) → ответ: метаданные архива + диагностика TLS
+```
+
+### Лабораторная инфраструктура
+
+- Эмулятор шлюза слушает только `127.0.0.1` (эфемерный порт, SunJSSE — провайдер сервера не влияет на исследуемую клиентскую проверку).
+- Тестовый CA (`CN=CVE-Path Lab Root CA`) создаётся раннером (bcpkix 1.77) при первом запуске, серверные сертификаты `CN=legacy-gateway.cvepath.lab` подписаны им; отдельный truststore содержит только лабораторный CA. Системные хранилища не используются.
+- `gw-correct.p12`: SAN `DNS:localhost` — соответствует имени подключения. `gw-ip-only.p12`: SAN только `IP:127.0.0.1`, **без** имени подключения.
+- Имя клиента — `localhost`: разрешается в 127.0.0.1 штатным локальным резолвером (публичный DNS не используется, `/etc/hosts` и системные сетевые настройки не изменяются, внешних подключений нет). Проверка сертификатов не отключается: TrustAll и ослабленные TrustManager не применяются.
+- Проверка сертификата: endpoint identification `"HTTPS"`; в режиме `https-url` её включает сам `HttpsURLConnection` (штатное поведение JDK при стандартном HostnameVerifier — код `sun.net.www.protocol.https.HttpsClient.afterConnect`), в режиме `explicit-socket` — клиент явно (`SSLParameters.setEndpointIdentificationAlgorithm`).
+
+### Сценарии и результаты
+
+| Сценарий | Сертификат шлюза | Клиент | BCJSSE | Результат |
+|---|---|---|---|---|
+| A | SAN DNS:localhost | HttpsURLConnection | 1.77 | HTTP 200, метаданные получены |
+| B | SAN только IP:127.0.0.1 | HttpsURLConnection | 1.77 | **HTTP 200 — сертификат, не соответствующий имени подключения, принят** |
+| C | SAN только IP:127.0.0.1 | createSocket("localhost", port) | 1.77 | отказ: `No name found matching localhost` |
+| D | SAN только IP:127.0.0.1 | HttpsURLConnection | **1.78** | отказ: `No hostname specified for HTTPS endpoint ID check` |
+| D-контроль | SAN DNS:localhost | HttpsURLConnection | 1.78 | HTTP 200 (исправленная версия работает штатно) |
+
+```bash
+curl -u admin:experiment -H "Content-Type: application/json" \
+  -d '{"scenario":"B"}' http://127.0.0.1:8080/integrations/archive-gateway/metadata
+```
+
+Ответ содержит `tlsDiagnostics` (полные доказательства раннера) и `runs` (для D — оба прогона).
+
+### Результаты исследования CVE-2024-34447
+
+CVE-2024-34447 (BC TLS Java до 1.0.19): при включённой endpoint identification и SSL-сокете, созданном без явного hostname (как в `HttpsURLConnection`), проверка hostname в BCJSSE могла выполняться по DNS-разрешённому IP-адресу — возможность DNS poisoning. Механизм по исходникам 1.77 и коммиту исправления `c47f6444a744396135322784b5fea1d35d46a8a7`:
+
+1. `HttpsClient.createSocket()` вызывает `SSLSocketFactory.createSocket()` без hostname; BCJSSE возвращает `ProvSSLSocketDirect` без имени; JDK подключает сокет по `InetSocketAddress("localhost", port)` (DNS-разрешение), а `setHost(host)` вызывает только для `sun...SSLSocketImpl` (не для BCJSSE).
+2. `ProvSSLSocketDirect.notifyConnected()` (1.77): при неуказанном hostname в клиентском режиме — `peerHost = peerAddress.getHostAddress()`, т.е. **строка разрешённого IP**.
+3. `ProvX509TrustManager.checkEndpointID` берёт имя из `sslSession.getPeerHost()`, сначала пробует SNI, при неудаче (исключение гасится и логируется уровнем FINE) **проверяет peerHost**.
+4. `HostnameUtil.checkHostname` для IP-строки сверяет SAN `iPAddress` — сертификат только с IP проходит.
+
+Разграничение уровней доказанности:
+
+1. **Уязвимая зависимость присутствует**: `bctls-jdk18on:1.77` (BC TLS 1.0.18) в изолированном classpath раннера (resolved граф Gradle).
+2. **BCJSSE зарегистрирован и используется**: `Security.insertProviderAt(new BouncyCastleJsseProvider(), 2)`, `SSLContext.getInstance("TLS", "BCJSSE")`; в ответе — `bcjsseProviderInfo: "Bouncy Castle JSSE Provider Version 1.0.18"`.
+3. **Уязвимый способ создания TLS-соединения выполняется**: `HttpsURLConnection` с фабрикой BCJSSE — класс сокета `org.bouncycastle.jsse.provider.ProvSSLSocketDirect_9`, endpoint identification `HTTPS`, SNI `host_name=localhost`.
+4. **Ошибочная проверка hostname подтверждена динамически** (сценарий B, 1.77): имя подключения `localhost` разрешается в `127.0.0.1`; сертификат с SAN только `IP:127.0.0.1` (имя подключения в SAN отсутствует) **принимается**, handshake успешен, HTTP 200, получены метаданные архива. Имя в сессии (`sessionPeerHost`) — `127.0.0.1`. Собственный лог BCJSSE (уровень FINE, захвачен раннером): `ProvX509TrustManager: Server's endpoint ID did not match the SNI host_name: localhost [CertificateException: No name found matching localhost]` — SNI-проверка не прошла, выполнен откат к peerHost.
+5. **JDB (JDK 17, JDWP)**: breakpoint `org.bouncycastle.jsse.provider.ProvX509TrustManager.checkEndpointID(java.lang.String, java.security.cert.X509Certificate, java.lang.String)` срабатывает дважды; стек первого вызова — line 436 (SNI-ветка, имя `localhost`), второго — **line 448 (откат, `checkEndpointID(peerHost, ...)` — peerHost=127.0.0.1)**; полный стек: `checkEndpointID ← checkExtendedTrust ← checkServerTrusted ← ProvSSLSocketDirect.checkServerTrusted ← TlsClientProtocol handshake ← ProvSSLSocketDirect.startHandshake ← sun.net.www.protocol.https.HttpsClient.afterConnect ← AbstractDelegateHttpsURLConnection.connect ← HttpURLConnection.getInputStream ← HttpsURLConnectionImpl.getResponseCode ← BcjsseArchiveClient.request ← TlsLabRunner.main` — путь HTTPS → BCJSSE → проверка сертификата.
+6. **Сравнение с исправленной версией** (сценарий D, отдельный classpath `lib-fixed` с bctls-jdk18on 1.78, тот же раннер): тот же сертификат только с IP отклоняется (`No hostname specified for HTTPS endpoint ID check` — 1.78 в `notifyConnected` оставляет peerHost=null вместо IP), корректный сертификат работает (HTTP 200). Поведение SunJSSE не подставлялось.
+7. **DNS poisoning не демонстрировался**: локальный лабораторный резолвер не подменялся, внешний трафик не перехватывался; продемонстрировано ядро уязвимости — проверка по DNS-разрешённому IP вместо исходного имени. SNI и hostname verification не смешивались (SNI-значение фиксировалось отдельно; различие SNI и проверки имени не считается доказательством).
+
+Позитивный/негативный контроль: сценарий A — корректный сертификат принимается; C — тот же IP-сертификат отвергается при явном hostname; HTTP-валидация: неизвестный сценарий — 400, без Basic — 401, несобранная лаборатория — 503 (`./gradlew prepareTlsLab`).
+
+### Semgrep L0–L3
+
+Semgrep 1.160.0, `cve-2024-34447/cve-2024-34447.yaml` (правила не изменялись, `semgrep --validate` — 0 ошибок); скан `experiment/src/main/java` + `experiment/src/tls-lab/java` (исходники раннера включены в анализ). Baseline до изменений: 0 находок. После:
+
+- **L0** (зависимость): `bctls-jdk18on:1.77` (BC TLS 1.0.18) в изолированном classpath раннера — условие CVE выполнено; в основном runtimeClasspath BC-артефакт только `bcprov-jdk15on:1.58`.
+- **L1** (`cve-34447-l1-provider`) — 1 TP: `Security.insertProviderAt(new BouncyCastleJsseProvider(), 2)` в `BcjsseArchiveClient.java:86`.
+- **L2** (`cve-34447-l2-https-url`) — 1 TP: `(HttpsURLConnection) new URL(...).openConnection()` там же (регистрация провайдера и соединение в одном файле/методе — как ожидает правило).
+- **L3** (`cve-34447-l3-ssl-no-host`) — 0, **подтверждённый FN**: правило ищет явный вызов `createSocket()`/`connect()` без hostname в коде приложения, но в реальном пути CVE сокет без hostname создаётся **внутри JDK** (`sun.net.www.protocol.https.HttpsClient.createSocket()`) — для статического анализа этот шаг невидим, динамически путь подтверждён (JDB, `ProvSSLSocketDirect_9`). Приложение и раннер ради срабатывания не менялись.
+- **FP**: не выявлены.
+
+### Ограничения эксперимента
+
+- Изоляция classpath: BCJSSE выполняется отдельным JVM-процессом, а не в процессе приложения — компромисс, необходимый для сосуществования со сценарием CVE-2018-1000613 (bcprov 1.58); фактический путь HTTPS → BCJSSE → проверка сертификата воспроизводится раннером, запускаемым сервисом приложения.
+- Криптопровайдер BC (`bcprov-jdk18on`) регистрируется в раннере до BCJSSE — штатная настройка BCJSSE (без неё BCJSSE 1.77 не может создать JcaTlsCrypto `SecureRandom "DEFAULT"` и не согласует схемы подписи с сервером).
+- Имя подключения — `localhost` (локальное разрешение в 127.0.0.1 без изменения системных настроек); сценарий атаки DNS poisoning моделировался подменой набора SAN сертификата, а не подменой резолвера.
+- Провайдер сервера — SunJSSE (не влияет на исследуемую клиентскую проверку); сравнение 1.77/1.78 выполнено тем же раннером с разными наборами jar, без подмены другим провайдером.
+- Проверки сертификатов нигде не отключались (нет TrustAll и ослабленных TrustManager); hostname verifier стандартный.
+- L3 Semgrep не детектирует создание сокета без hostname внутри JDK — граница возможностей статического анализа, зафиксирована как FN.
 
 ## Запуск
 
