@@ -56,7 +56,7 @@ cve-2021-42392/
 
 ## Покрытие
 
-| CVE | Компонент | CWE | Правил | L1 | L2 | L3 | L3 audit |
+| CVE | Компонент | CWE | Правил | L1 | L2 | L3 strict | L3 audit |
 |---|---|---|---|---|---|---|---|
 | CVE-2018-1000613 | bcprov-jdk15on | CWE-470 | 5 | 1 | 2 | 1 | 1 |
 | CVE-2021-42392 | h2 | CWE-502 | 7 | 1 | 3 | 1 | 2 |
@@ -67,19 +67,28 @@ cve-2021-42392/
 | CVE-2025-35036 | hibernate-validator | CWE-94 | 3 | 1 | 1 | 1 | 0 |
 | CVE-2025-46295 | commons-text | - | 3 | 1 | 1 | 1 | 0 |
 | CVE-2025-48924 | commons-lang3 | CWE-674 | 4 | 1 | 1 | 1 | 1 |
-| CVE-2026-0603 | hibernate-core | CWE-89 | 8 | 4 | 3 | 1 | 0 |
+| CVE-2026-0603 | hibernate-core | CWE-89 | 8 | 4 | 3 | 0 | 1 |
 | CVE-2026-22731 | Spring Boot Actuator | CWE-288 | 6 | 2 | 2 | 0 | 2 |
-| CVE-2026-22738 | Spring AI | - | 6 | 1 | 2 | 2 | 1 |
+| CVE-2026-22738 | Spring AI | - | 3 | 1 | 1 | 0 | 1 |
 | CVE-2026-24400 | assertj-core | CWE-611 | 3 | 1 | 1 | 1 | 0 |
-| CVE-2026-40473 | camel-mina | CWE-502 | 5 | 1 | 2 | 1 | 1 |
+| CVE-2026-40473 | camel-mina | CWE-502 | 5 | 1 | 2 | 0 | 2 |
 | CVE-2026-40477 | thymeleaf | CWE-917 | 3 | 1 | 1 | 0 | 1 |
 
-Всего 15 CVE и 68 правил: 25 L3 (11 strict, 14 audit). Уровни и классификация
-считаются по `metadata.reachability_level` и `metadata.subcategory`.
+Всего 15 CVE и 65 правил: 20 L1, 22 L2 и 23 L3 (7 strict, 16 audit). Уровни и
+классификация считаются по `metadata.reachability_level` и `metadata.subcategory`.
+
+На Semgrep 1.160.0 валидированы все 65 правил с уникальными ID; 15/15 наборов
+тестов прошли (23 прогона сниппетов). Аннотированные ожидания есть для 60/65 правил.
+Оставшиеся 5 правил используют `generic` и ограничены конфигурационными файлами;
+текущий автоматический прогон их не проверяет.
 
 14 CVE из таблицы реализованы в экспериментальном приложении
 [experiment/](experiment/) (Document Service); CVE-2026-24400 связана с тестовой
 зависимостью и в экспериментальную выборку не входит.
+
+Последний воспроизведённый скан Document Service: 100 файлов, 55 находок и 39
+сработавших правил. Максимальные уровни для 14 CVE: 7 — L2, 6 — L3 audit,
+1 — L3 strict. Количество находок не равно количеству подтверждённых уязвимостей.
 
 Наличие правила уровня L3 не означает, что L3 достижим на реальном коде. Для
 CVE-2026-0603 и CVE-2026-40473 путь данных проходит через границу, которую Semgrep не
@@ -111,16 +120,17 @@ python3 scripts/test_report.py          # тесты генератора отч
 ```
 
 `semgrep --test` требует, чтобы аннотации в сниппете точно совпадали с набором
-срабатывающих правил и с номерами строк. Известные расхождения зафиксированы в
-[docs/known-failures.json](docs/known-failures.json) и не роняют CI; причины и
+срабатывающих правил и с номерами строк. Сейчас
+[docs/known-failures.json](docs/known-failures.json) пуст (`{}`), исключений нет;
 исторический разбор - в [docs/known-issues.md](docs/known-issues.md).
 
 ## GitHub Actions
 
 Workflow `.github/workflows/rules.yml` запускается при `push`, `pull_request` и
 вручную (`workflow_dispatch`). Один job на Ubuntu: Python 3.11, Semgrep 1.160.0,
-Java 17 + Gradle Wrapper для сборки `experiment/`. Код наружу не передаётся,
-Semgrep Cloud не используется, права - только `contents: read`.
+Java 17 + Gradle Wrapper для сборки `experiment/`. Semgrep Cloud не используется;
+скан выполняется на GitHub-hosted runner, поэтому код доступен инфраструктуре
+GitHub Actions. Права workflow - только `contents: read`.
 
 Summary запуска (вкладка Summary в Actions) содержит три раздела:
 
@@ -144,11 +154,15 @@ CI падает при невалидных конфигах, ошибках с�
 правилам `snippets/results.{json,csv}`, находки эксперимента
 `experiment/findings.csv` и сырой `experiment/semgrep.json`.
 
-Локально то же самое воспроизводится командами выше; полный CI-эквивалент:
+Локальный прогон отчёта после успешной сборки:
 
 ```
+cd experiment && ./gradlew clean build && cd ..
 python3 scripts/report.py --ci --build-outcome ok
 ```
+
+Параметр `--build-outcome` лишь записывает результат сборки в отчёт, но не
+запускает Gradle. Для проверки полного workflow нужен GitHub Actions.
 
 ## Документация
 

@@ -1,5 +1,6 @@
 .gradle/
 build/
 !gradle/wrapper/gradle-wrapper.jar
-docs/
+/docs/*
+!/docs/research-notes.md
 data/
