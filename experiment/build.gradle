@@ -1,0 +1,126 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '3.4.5'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+// Изолированный source set TLS-лаборатории CVE-2024-34447: раннер BCJSSE
+// выполняется отдельным JVM-процессом со своим classpath (bctls-jdk18on),
+// поэтому bcprov/bcpkix/bcutil 1.77 и 1.78 не попадают в основной
+// runtimeClasspath приложения (там зафиксирован bcprov-jdk15on:1.58 для
+// сценария CVE-2018-1000613).
+sourceSets {
+    tlsLab {
+        java {
+            srcDir 'src/tls-lab/java'
+        }
+    }
+}
+
+configurations {
+    // Исправленный выпуск BCJSSE (1.78) для сценария сравнения D.
+    // Не подключается ни к одному classpath приложения — только копируется
+    // задачей syncTlsLabFixedLibs в build/tls-lab/lib-fixed.
+    bcjsseFixed
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    implementation 'org.springframework.boot:spring-boot-starter-security'
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+
+    implementation 'org.hibernate.validator:hibernate-validator:6.1.5.Final'
+    implementation 'jakarta.validation:jakarta.validation-api:2.0.2'
+    implementation 'org.glassfish:jakarta.el:3.0.3'
+
+    implementation 'org.thymeleaf:thymeleaf:3.1.3.RELEASE'
+
+    implementation 'org.apache.wicket:wicket-util:10.0.0'
+
+    implementation 'org.apache.commons:commons-text:1.9'
+
+    implementation 'log4j:log4j:1.2.17'
+
+    implementation 'org.codehaus.janino:janino:3.1.12'
+
+    implementation 'org.hibernate:hibernate-core-jakarta:5.6.15.Final'
+
+    implementation 'ch.qos.logback:logback-classic:1.5.12'
+    implementation 'ch.qos.logback:logback-core:1.5.12'
+
+    implementation 'com.h2database:h2:2.0.204'
+
+    implementation 'org.springframework.ai:spring-ai-vector-store:1.0.4'
+
+    implementation platform('org.apache.camel:camel-bom:4.10.7')
+    implementation 'org.apache.camel:camel-core'
+    implementation 'org.apache.camel:camel-mina'
+
+    implementation 'org.bouncycastle:bcprov-jdk15on:1.58'
+
+    // Уязвимая версия BCJSSE (BC TLS 1.0.18, CVE-2024-34447) — ТОЛЬКО в
+    // изолированном classpath раннера TLS-лаборатории. Линейка артефактов
+    // jdk15on закончилась на 1.70, BCJSSE 1.77 поставляется как bctls-jdk18on.
+    // POM bctls объявляет только bcprov/bcutil; bcpkix добавлен явно —
+    // он нужен раннеру для генерации тестовых сертификатов лабораторного CA.
+    tlsLabImplementation 'org.bouncycastle:bctls-jdk18on:1.77'
+    tlsLabImplementation 'org.bouncycastle:bcpkix-jdk18on:1.77'
+
+    // Исправленный выпуск (BC TLS 1.0.19) для сценария D.
+    bcjsseFixed 'org.bouncycastle:bctls-jdk18on:1.78'
+    bcjsseFixed 'org.bouncycastle:bcprov-jdk18on:1.78'
+    bcjsseFixed 'org.bouncycastle:bcpkix-jdk18on:1.78'
+    bcjsseFixed 'org.bouncycastle:bcutil-jdk18on:1.78'
+
+    testImplementation platform('org.junit:junit-bom:5.10.2')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
+}
+
+// Сборка изолированной TLS-лаборатории: классы раннера + два набора
+// BC-артефактов (уязвимый 1.77 и исправленный 1.78). Приложение запускает
+// раннер через ProcessBuilder с classpath build/tls-lab/classes + lib-*.
+tasks.register('syncTlsLabClasses', Copy) {
+    dependsOn sourceSets.tlsLab.classesTaskName
+    from(sourceSets.tlsLab.output)
+    into layout.buildDirectory.dir('tls-lab/classes')
+}
+
+tasks.register('syncTlsLabVulnerableLibs', Sync) {
+    from(configurations.tlsLabRuntimeClasspath)
+    into layout.buildDirectory.dir('tls-lab/lib-vulnerable')
+}
+
+tasks.register('syncTlsLabFixedLibs', Sync) {
+    from(configurations.bcjsseFixed)
+    into layout.buildDirectory.dir('tls-lab/lib-fixed')
+}
+
+tasks.register('prepareTlsLab') {
+    group = 'lab'
+    description = 'Собирает изолированную TLS-лабораторию CVE-2024-34447 (раннер + classpath BCJSSE 1.77/1.78).'
+    dependsOn 'syncTlsLabClasses', 'syncTlsLabVulnerableLibs', 'syncTlsLabFixedLibs'
+}
+
+tasks.named('bootJar') {
+    dependsOn 'prepareTlsLab'
+}
+
+tasks.named('build') {
+    dependsOn 'prepareTlsLab'
+}

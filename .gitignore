@@ -1,1 +1,6 @@
 .semgrepignore
+reports/
+__pycache__/
+
+# Maven build artifacts
+target/

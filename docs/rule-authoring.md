@@ -52,7 +52,37 @@ cve-2026-40477-l1-string-template-resolver
 - `metadata.reachability_level` - источник истины для отчётов;
 - `metadata.cve` совпадает с каталогом. Проверять при копировании правила: чужой CVE
   в метаданных ломает сопоставление находки с находкой SCA;
-- `severity` по уровню: `INFO` для L1, `WARNING` для L2, `ERROR` для L3.
+- `severity` по уровню: `INFO` для L1, `WARNING` для L2, `ERROR` для L3
+  (классификация `strict`/`audit` severity не меняет - она не связана с серьёзностью).
+
+## Классификация L3: strict и audit
+
+`L3 strict` - правило статически связывает источник, вызов опасной функциональности
+и поток данных между ними в пределах одного метода. Типовые признаки: явный
+HTTP-источник (аннотированный параметр, `getParameter`/`getHeader`), sink,
+типизированный к уязвимой библиотеке, taint между ними.
+
+`L3 audit` - правило видит существенную часть опасного пути, но часть условий не
+подтверждена: происхождение данных (env/properties вместо HTTP), конфигурация
+библиотеки (используется ли H2/JDBCAppender/SimpleVectorStore), соответствие
+вызываемого API реальному sink (нетипизированный `$ENGINE.process(...)`) или
+межфайловые потоки (Controller → Service).
+
+```yaml
+    metadata:
+      reachability_level: L3
+      subcategory: [vuln]      # strict
+      # или
+      subcategory: [audit]     # audit
+```
+
+`message` строгого правила начинается с `[L3]`, audit-правила - с `[L3 audit]`.
+Классификация в `subcategory` - источник истины для отчётов; префикс в `message`
+важен только для чтения вывода Semgrep человеком. Скрипт `scripts/report.py`
+понимает формы `subcategory: [audit]`, `subcategory: audit` и префиксы
+`[L3 audit]` / `[L3][audit]` в message (обратная совместимость); правило без
+классификации попадает в отчёт как unclassified, а не считается strict
+автоматически.
 
 ## Правила по конфигурационным файлам
 
