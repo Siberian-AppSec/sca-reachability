@@ -5,9 +5,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   rules:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -18,35 +22,47 @@ jobs:
       - name: install semgrep
         run: pip install semgrep==1.160.0
 
-      - name: semgrep --validate
+      - name: синтаксис и тесты утилит
         run: |
-          for dir in cve-*/; do
-            dir=${dir%/}
-            if semgrep --validate --config "$dir/$dir.yaml" --metrics=off >/dev/null 2>&1; then
-              echo "ok       $dir"
-            else
-              echo "невалиден $dir"
-              echo "::error file=$dir/$dir.yaml::конфиг невалиден"
-              semgrep --validate --config "$dir/$dir.yaml" --metrics=off 2>&1 | grep '\[ERROR\]' || true
-            fi
-          done
+          python3 -m compileall -q scripts/
+          bash -n scripts/run-tests.sh
+          python3 scripts/test_report.py
 
-      - name: semgrep --test
-        run: bash scripts/run-tests.sh | tee /tmp/tests.txt
+      - uses: actions/setup-java@v4
+        if: ${{ hashFiles('experiment/**') != '' }}
+        with:
+          distribution: temurin
+          java-version: '17'
 
-      - name: сводка
+      # Отдельный от Semgrep статус: ошибка сборки показывается в сводке
+      # как Build failed и роняет CI, но не подменяет результаты правил.
+      - name: сборка Document Service
+        id: build
+        if: ${{ hashFiles('experiment/**') != '' }}
+        continue-on-error: true
+        working-directory: experiment
+        run: ./gradlew clean build --no-daemon
+
+      # Полный прогон: валидация и semgrep --test всех каталогов, скан
+      # experiment/ (14 CVE), Markdown-сводка, артефакты в reports/.
+      # Код возврата - вердикт CI: невалидные конфиги, ошибки скана и
+      # новые расхождения сверх docs/known-failures.json роняют job;
+      # известные проблемы и Semgrep-находки на уязвимом коде - нет.
+      - name: проверка правил и сводка
+        if: ${{ !cancelled() }}
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          case "${BUILD_OUTCOME:-}" in
+            success) outcome=ok ;;
+            failure) outcome=fail ;;
+            *) outcome=skipped ;;
+          esac
+          python3 scripts/report.py --ci --build-outcome "$outcome" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: артефакты
         if: always()
-        run: |
-          {
-            echo '## Правила'
-            echo
-            python3 scripts/report.py --markdown
-            echo
-            echo '## semgrep --test'
-            echo
-            echo '```'
-            grep -E '^==|passed|did not pass|mismatch|не прошли' /tmp/tests.txt || true
-            echo '```'
-            echo
-            echo 'Разбор расхождений: docs/known-issues.md'
-          } >> "$GITHUB_STEP_SUMMARY"
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: reports/
